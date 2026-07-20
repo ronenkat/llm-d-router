@@ -33,7 +33,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/coordinator/pipeline"
 )
 
-const RequestInlineCompactionStepName = "request_inline_compaction"
+const RequestInlineCompactionStepName = "request-inline-compaction"
 
 // compactionBodySizeThreshold is the minimum serialized request body size in
 // characters required to trigger compaction.
