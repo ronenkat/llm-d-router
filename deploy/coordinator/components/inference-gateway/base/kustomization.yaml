@@ -1,0 +1,11 @@
+# ------------------------------------------------------------------------------
+# Inference Gateway Base RBAC Component
+#
+# Shared Role granting EPP pods read access to InferencePool/pod/token-review
+# resources. Bind a ServiceAccount to this Role per EPP instance.
+# ------------------------------------------------------------------------------
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+- rbac.yaml

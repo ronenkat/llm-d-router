@@ -1,0 +1,152 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: context-guru-config
+data:
+  toon.yaml: |
+    # Config 1 — deterministic reformatter (no LLM, no store, no markers).
+    #
+    # Re-encodes uniform JSON object-arrays in tool outputs as TOON (Token-Oriented
+    # Object Notation): the field names are listed once, then one comma-separated row
+    # per element — dropping the braces/keys/quotes that dominate a JSON array's token
+    # cost. `format` first collapses pretty-printed JSON to compact JSON. Both are
+    # lossless Reformats, so nothing is stashed and the store stays off.
+    pipeline: [format, toon]
+
+    components:
+      format:
+        min_tokens: 50
+      toon:
+        min_tokens: 50
+
+    # No reversibility needed: this endpoint hands the compacted body straight back
+    # to the caller, so the state store is disabled entirely.
+    store:
+      enabled: false
+
+  extract-code.yaml: |
+    # Config 2 — LLM code extraction (the extract component, strategy: code).
+    #
+    # A cheap LLM writes a sandboxed Starlark filter that deletes irrelevant lines
+    # from large tool outputs, keeping only what the current goal needs. The output
+    # is verified to be a deletion-only subsequence of the input (rewrite: false), so
+    # it never hallucinates content. Irreversible here: marker_mode "off" drops the
+    # removed lines with no <<cg:…>> marker and no stash, and the store is disabled.
+    pipeline: [extract]
+
+    components:
+      extract:
+        strategy: code
+        marker_mode: "off"        # no markers; irreversible drop (pairs with store off)
+        rewrite: false            # keep the verified deletion-only guarantee
+        trigger:
+          min_request_tokens: 20000   # only spend an LLM call on genuinely large requests
+          min_output_tokens: 2000     # …and only on genuinely large individual tool outputs
+        # Model endpoint + credentials live here (source: config). Point base_url at
+        # your LLM (e.g. the llm-d gateway or any OpenAI-compatible endpoint). Leave
+        # api_key empty to fall back to OPENAI_API_KEY / ANTHROPIC_API_KEY from env.
+        model:
+          source: config
+          provider: openai
+          base_url: http://your-llm-endpoint:8000
+          model: gpt-4o-mini
+          api_key: ""
+
+    store:
+      enabled: false
+
+  summarize.yaml: |
+    # Config 3 — whole-transcript summarizer (the summarize component).
+    #
+    # A cheap LLM compresses the middle of a long conversation into a single summary
+    # message, keeping msg0 (system/first) plus the last few turns verbatim. Best for
+    # long agentic sessions where the transcript itself is the token cost. Marker
+    # mode "off" + store disabled makes it irreversible: the summarized span is
+    # replaced outright, no <<cg:…>> markers, nothing stashed.
+    pipeline: [summarize]
+
+    components:
+      summarize:
+        summary_level: regular    # concise | regular | highly_detailed
+        keep_last: 3              # turns kept verbatim at the tail
+        min_tokens: 500           # min span size worth summarizing
+        resummarize_tokens: 6000  # roll the summary forward once the fresh tail exceeds this
+        marker_mode: "off"
+        trigger:
+          min_messages: 12            # don't summarize short conversations
+          min_request_tokens: 40000   # …or small ones
+        model:
+          source: config
+          provider: openai
+          base_url: http://your-llm-endpoint:8000
+          model: gpt-4o-mini
+          api_key: ""
+
+    store:
+      enabled: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: context-guru
+  labels:
+    app: context-guru
+spec:
+  selector:
+    app: context-guru
+  ports:
+    - name: http
+      port: 4000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: context-guru
+  labels:
+    app: context-guru
+spec:
+  selector:
+    matchLabels:
+      app: context-guru
+  template:
+    metadata:
+      labels:
+        app: context-guru
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      containers:
+        - name: context-guru
+          image: ${CONTEXT_GURU_IMAGE}
+          ports:
+            - name: http
+              containerPort: 4000
+          env:
+            - name: CONFIG
+              value: "/app/configs/toon.yaml"
+          volumeMounts:
+            - name: config
+              mountPath: /app/configs
+              readOnly: true
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: config
+          configMap:
+            name: context-guru-config
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault

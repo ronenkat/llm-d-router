@@ -1,0 +1,104 @@
+# Sets the vLLM decode deployment image, model, replicas, HF env, and the
+# SharedStorageConnector KV transfer config. No routing sidecar — the sidecar
+# initContainer is removed by the JSON patch in kustomization.yaml, and args
+# below target port 8000 directly instead of the sidecar-proxied 8200.
+# Uses ghcr.io/llm-d/llm-d-cuda which is built for OpenShift arbitrary UIDs.
+# Volume mounts at /.cache, /.triton, /.config, /dev/shm, /model-cache prevent
+# passwd lookup failures and keep model weights on a defined volume; /kv-cache
+# is the shared PVC the decode pod reads prefill's KV blocks from.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-d
+spec:
+  replicas: ${VLLM_REPLICA_COUNT_D}
+  selector:
+    matchLabels:
+      app: ${POOL_NAME}
+      llm-d.ai/component: decode
+  template:
+    metadata:
+      labels:
+        app: ${POOL_NAME}
+        llm-d.ai/role: decode
+    spec:
+      containers:
+      - name: vllm
+        image: ${VLLM_IMAGE}
+        command: ["vllm", "serve"]
+        args:
+        - "${MODEL_NAME}"
+        - "--port=8000"
+        - "--served-model-name=${MODEL_NAME}"
+        - "--disable-uvicorn-access-log"
+        - "--gpu-memory-utilization=0.90"
+        - "--kv-transfer-config={\"kv_connector\":\"SharedStorageConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"shared_storage_path\":\"${KV_STORAGE_PATH}\"}}"
+        env:
+        - name: HF_HOME
+          value: /model-cache
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: ${HF_SECRET_KEY}
+        resources:
+          limits:
+            cpu: "16"
+            memory: 48Gi
+            nvidia.com/gpu: "1"
+          requests:
+            cpu: "8"
+            memory: 32Gi
+            nvidia.com/gpu: "1"
+        volumeMounts:
+        - mountPath: /.cache
+          name: torch-compile-cache
+        - mountPath: /.triton
+          name: triton-cache
+        - mountPath: /.config
+          name: vllm-config
+        - mountPath: /dev/shm
+          name: shm
+        - mountPath: /model-cache
+          name: model-storage
+        - mountPath: ${KV_STORAGE_PATH}
+          name: kv-cache
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 15
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 120
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 5
+          timeoutSeconds: 2
+          failureThreshold: 3
+      volumes:
+      - name: torch-compile-cache
+        emptyDir: {}
+      - name: triton-cache
+        emptyDir: {}
+      - name: vllm-config
+        emptyDir: {}
+      - name: shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 10Gi
+      - name: model-storage
+        emptyDir:
+          sizeLimit: 20Gi
+      - name: kv-cache
+        persistentVolumeClaim:
+          claimName: kv-cache

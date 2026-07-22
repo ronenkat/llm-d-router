@@ -1,0 +1,69 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Request-Inline-Compaction PD environment.
+#
+# Deploys the coordinator with the request-inline-compaction pipeline step,
+# followed by real P/D disaggregation: one prefill vLLM pod and one decode
+# vLLM pod coordinated via vLLM's SharedStorageConnector over a shared PVC.
+# Each phase gets its own dedicated InferencePool and EPP, with the Istio
+# Inference Gateway routing on the EPP-Phase header.
+#
+# Variables resolved by envsubst before applying:
+#   NAMESPACE               - target Kubernetes namespace
+#   MODEL_NAME              - HuggingFace model id or local path
+#   POOL_NAME               - InferencePool / vLLM app label (e.g. "my-model-pool")
+#   EPP_NAME                - EPP Deployment/Service name prefix (e.g. "my-model-epp")
+#   EPP_IMAGE               - EPP container image
+#   VLLM_IMAGE              - vLLM container image
+#   VLLM_REPLICA_COUNT_P    - vLLM prefill replica count (1 for single-node)
+#   VLLM_REPLICA_COUNT_D    - vLLM decode replica count (1 for single-node)
+#   VLLM_DATA_PARALLEL_SIZE - data-parallel ranks per pod (1 for single-node)
+#   KV_STORAGE_PATH         - shared PVC mount path for SharedStorageConnector
+#   KV_CACHE_PVC_SIZE       - shared PVC size (e.g. "10Gi")
+#   COORDINATOR_IMAGE       - coordinator container image
+#   HF_TOKEN                - HuggingFace token (empty for public models)
+#   HF_SECRET_KEY           - key inside the HF secret (default: token)
+#   GATEWAY_SERVICE_TYPE    - Istio-managed gateway Service type (LoadBalancer or NodePort)
+#   METRICS_ENDPOINT_AUTH   - EPP metrics auth (true/false)
+
+namespace: ${NAMESPACE}
+
+resources:
+- ../../components/vllm-prefill/
+- ../../components/vllm-decode/
+- ../../coordinator/components/coordinator/
+- ../../coordinator/components/inference-gateway/base/
+- ../../coordinator/components/inference-gateway/epd-pools/prefill/
+- ../../coordinator/components/inference-gateway/epd-pools/decode/
+- kv-cache-pvc.yaml
+- gateway.yaml
+- httproute.yaml
+- hf-secret.yaml
+
+configMapGenerator:
+- name: epp-config-prefill
+  files:
+  - epp-config.yaml=epp-config-prefill.yaml
+  options:
+    disableNameSuffixHash: true
+- name: epp-config-decode
+  files:
+  - epp-config.yaml=epp-config-decode.yaml
+  options:
+    disableNameSuffixHash: true
+- name: llm-d-coordinator-config
+  files:
+  - coordinator.yaml
+  options:
+    disableNameSuffixHash: true
+
+patches:
+- path: patch-vllm-prefill.yaml
+- path: patch-vllm-decode.yaml
+- patch: |-
+    - op: remove
+      path: /spec/template/spec/initContainers
+  target:
+    kind: Deployment
+    name: vllm-d

@@ -1,0 +1,13 @@
+# ------------------------------------------------------------------------------
+# Inference Gateway Decode Pool Component
+#
+# Dedicated EPP + InferencePool for the decode phase, selecting pods labeled
+# llm-d.ai/role: decode. Requires the shared epp-reader Role (../base/) and an
+# epp-config-decode ConfigMap supplied by the consuming environment.
+# ------------------------------------------------------------------------------
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+- epp.yaml
+- inference-pool.yaml

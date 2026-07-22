@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-gateway
+data:
+  service: |
+    spec:
+      type: "${GATEWAY_SERVICE_TYPE}"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: inference-gateway
+  labels:
+    istio.io/enable-inference-extproc: "true"
+spec:
+  gatewayClassName: istio
+  infrastructure:
+    parametersRef:
+      name: inference-gateway
+      group: ""
+      kind: ConfigMap
+  listeners:
+  - name: default
+    port: 80
+    protocol: HTTP
+    allowedRoutes:
+      namespaces:
+        from: All
