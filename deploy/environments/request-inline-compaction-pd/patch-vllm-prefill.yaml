@@ -1,10 +1,11 @@
 # Sets the vLLM prefill deployment image, model, replicas, HF env, and the
-# SharedStorageConnector KV transfer config. The prefill component has no
-# routing sidecar already; this patch only supplies real-model configuration.
+# NixlConnector KV transfer config. The prefill component has no routing
+# sidecar already; this patch only supplies real-model configuration.
 # Uses ghcr.io/llm-d/llm-d-cuda which is built for OpenShift arbitrary UIDs.
 # Volume mounts at /.cache, /.triton, /.config, /dev/shm, /model-cache prevent
-# passwd lookup failures and keep model weights on a defined volume; /kv-cache
-# is the shared PVC the decode pod reads prefill's KV blocks from.
+# passwd lookup failures and keep model weights on a defined volume.
+# VLLM_NIXL_SIDE_CHANNEL_HOST is the pod's own IP: the decode pod dials it
+# directly on the nixl port to pull KV blocks over RDMA/UCX.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -31,7 +32,8 @@ spec:
         - "--served-model-name=${MODEL_NAME}"
         - "--disable-uvicorn-access-log"
         - "--gpu-memory-utilization=0.90"
-        - "--kv-transfer-config={\"kv_connector\":\"SharedStorageConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"shared_storage_path\":\"${KV_STORAGE_PATH}\"}}"
+        - "--block-size=128"
+        - "--kv-transfer-config={\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_both\"}"
         env:
         - name: HF_HOME
           value: /model-cache
@@ -40,6 +42,14 @@ spec:
             secretKeyRef:
               name: hf-token
               key: ${HF_SECRET_KEY}
+        - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        ports:
+        - name: nixl
+          containerPort: 5600
+          protocol: TCP
         resources:
           limits:
             cpu: "16"
@@ -60,8 +70,6 @@ spec:
           name: shm
         - mountPath: /model-cache
           name: model-storage
-        - mountPath: ${KV_STORAGE_PATH}
-          name: kv-cache
         startupProbe:
           httpGet:
             path: /health
@@ -98,6 +106,3 @@ spec:
       - name: model-storage
         emptyDir:
           sizeLimit: 20Gi
-      - name: kv-cache
-        persistentVolumeClaim:
-          claimName: kv-cache

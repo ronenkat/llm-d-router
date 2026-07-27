@@ -5,9 +5,9 @@ kind: Kustomization
 #
 # Deploys the coordinator with the request-inline-compaction pipeline step,
 # followed by real P/D disaggregation: one prefill vLLM pod and one decode
-# vLLM pod coordinated via vLLM's SharedStorageConnector over a shared PVC.
-# Each phase gets its own dedicated InferencePool and EPP, with the Istio
-# Inference Gateway routing on the EPP-Phase header.
+# vLLM pod coordinated via vLLM's NixlConnector over a direct RDMA/UCX side
+# channel. Each phase gets its own dedicated InferencePool and EPP, with the
+# Istio Inference Gateway routing on the EPP-Phase header.
 #
 # Variables resolved by envsubst before applying:
 #   NAMESPACE               - target Kubernetes namespace
@@ -19,8 +19,6 @@ kind: Kustomization
 #   VLLM_REPLICA_COUNT_P    - vLLM prefill replica count (1 for single-node)
 #   VLLM_REPLICA_COUNT_D    - vLLM decode replica count (1 for single-node)
 #   VLLM_DATA_PARALLEL_SIZE - data-parallel ranks per pod (1 for single-node)
-#   KV_STORAGE_PATH         - shared PVC mount path for SharedStorageConnector
-#   KV_CACHE_PVC_SIZE       - shared PVC size (e.g. "10Gi")
 #   COORDINATOR_IMAGE       - coordinator container image
 #   HF_TOKEN                - HuggingFace token (empty for public models)
 #   HF_SECRET_KEY           - key inside the HF secret (default: token)
@@ -36,7 +34,6 @@ resources:
 - ../../coordinator/components/inference-gateway/base/
 - ../../coordinator/components/inference-gateway/epd-pools/prefill/
 - ../../coordinator/components/inference-gateway/epd-pools/decode/
-- kv-cache-pvc.yaml
 - gateway.yaml
 - httproute.yaml
 - hf-secret.yaml

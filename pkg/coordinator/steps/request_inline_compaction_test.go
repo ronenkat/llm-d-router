@@ -278,6 +278,36 @@ func TestRequestInlineCompactionStep_PassthroughOnTimeout(t *testing.T) {
 	}
 }
 
+// TestRequestInlineCompactionStep_CustomMinSizeThreshold verifies that a
+// configured min_size_threshold overrides the default and triggers compaction
+// for a body that would otherwise be skipped as too small.
+func TestRequestInlineCompactionStep_CustomMinSizeThreshold(t *testing.T) {
+	compactedBody := map[string]any{"model": "test-model", "messages": compactedValue}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(compactedBody)
+	}))
+	defer server.Close()
+
+	step, err := NewRequestInlineCompactionStep(nil, map[string]any{"min_size_threshold": 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step.(*RequestInlineCompactionStep).SetServiceAddress(server.URL)
+
+	reqCtx := &pipeline.RequestContext{
+		OriginalPath:    gateway.PathChatCompletions,
+		OriginalHeaders: compactionHeaders(),
+		Body:            smallBody(),
+	}
+
+	if err := step.Execute(context.Background(), reqCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if reqCtx.Body["messages"] != compactedValue {
+		t.Fatalf("expected body to be replaced; messages = %v", reqCtx.Body["messages"])
+	}
+}
+
 // TestRequestInlineCompactionStep_SkipsNonCompletionPath verifies that paths
 // outside /v1/completions and /v1/chat/completions are skipped unconditionally.
 func TestRequestInlineCompactionStep_SkipsNonCompletionPath(t *testing.T) {

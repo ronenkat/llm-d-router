@@ -79,6 +79,7 @@ spec:
         - --config-file
         - "/etc/epp/epp-config.yaml"
         - --metrics-endpoint-auth=${METRICS_ENDPOINT_AUTH}
+        - --secure-serving=false
         ports:
         - containerPort: 9002
         - containerPort: 9003

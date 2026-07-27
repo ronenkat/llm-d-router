@@ -6,8 +6,8 @@ Stop and report if any step fails.
 
 This deployment runs the `request-inline-compaction` pipeline step in front of
 real P/D disaggregation: one prefill vLLM pod and one decode vLLM pod, each
-with its own InferencePool and EPP, coordinated via vLLM's
-`SharedStorageConnector` over a shared PVC.
+with its own InferencePool and EPP, coordinated via vLLM's `NixlConnector`
+over a direct RDMA/UCX side channel.
 
 ## Topology
 
@@ -18,8 +18,8 @@ with its own InferencePool and EPP, coordinated via vLLM's
 - Two EPP (Endpoint Picker) pods, one per pool.
 - One Istio Inference Gateway, routing on the `EPP-Phase` header to the
   matching pool.
-- One shared `ReadWriteMany` PVC mounted by both vLLM pods for KV-cache
-  handoff.
+- Prefill and decode vLLM pods exchange KV blocks directly over a NIXL side
+  channel; no shared storage is involved.
 - One compaction server (provided externally — not deployed by this overlay).
 
 ```
@@ -53,7 +53,6 @@ Files:
 - `compaction.yaml`         — context-guru ConfigMap, Service, and Deployment
 - `epp-config-prefill.yaml` — Prefill EPP plugin config (ConfigMap source)
 - `epp-config-decode.yaml`  — Decode EPP plugin config (ConfigMap source)
-- `kv-cache-pvc.yaml`       — Shared PVC for the SharedStorageConnector
 - `gateway.yaml`            — Istio Gateway + Service-type ConfigMap
 - `httproute.yaml`          — HTTPRoute with EPP-Phase header-matched rules
 - `hf-secret.yaml`          — HuggingFace token Secret
@@ -77,8 +76,6 @@ shared EPP RBAC Role come from
    (default: `ghcr.io/ronenkat/context-guru-proxy`).
 7. A compaction server reachable from within the cluster. Its base URL is
    required as `COMPACTION_ADDRESS`.
-8. A `StorageClass` in the cluster that supports `ReadWriteMany` access mode,
-   for the shared KV-cache PVC.
 
 ## Required environment variables
 
@@ -97,13 +94,11 @@ source .env
 : "${POOL_NAME:=qwen3-pool}"
 : "${EPP_NAME:=qwen3-epp}"
 : "${EPP_IMAGE:=ghcr.io/llm-d/llm-d-inference-scheduler:latest}"
-: "${VLLM_IMAGE:=ghcr.io/llm-d/llm-d-cuda:v0.5.1}"
+: "${VLLM_IMAGE:=ghcr.io/llm-d/llm-d-cuda:latest}"
 : "${VLLM_REPLICA_COUNT_P:=1}"
 : "${VLLM_REPLICA_COUNT_D:=1}"
 : "${VLLM_DATA_PARALLEL_SIZE:=1}"
 : "${VLLM_EXTRA_ARGS_D:=}"
-: "${KV_STORAGE_PATH:=/kv-cache}"
-: "${KV_CACHE_PVC_SIZE:=10Gi}"
 : "${HF_SECRET_KEY:=token}"
 : "${GATEWAY_SERVICE_TYPE:=LoadBalancer}"
 : "${METRICS_ENDPOINT_AUTH:=false}"
@@ -203,15 +198,7 @@ Increase `--timeout` if the model is large.
 
 Success criterion: all six rollouts print "successfully rolled out".
 
-### Step 5: Verify the KV-cache PVC is bound
-
-```bash
-kubectl get pvc kv-cache -n "${NAMESPACE}" -o jsonpath='{.status.phase}'
-```
-
-Success criterion: prints `Bound`.
-
-### Step 6: Verify both InferencePools are ready
+### Step 5: Verify both InferencePools are ready
 
 `InferencePool` has no printer-column status; read the `Accepted` condition
 under `status.parents`:
@@ -225,7 +212,7 @@ kubectl get inferencepool "${POOL_NAME}-decode" -n "${NAMESPACE}" \
 
 Success criterion: both print `True`.
 
-### Step 7: Verify the Gateway is programmed
+### Step 6: Verify the Gateway is programmed
 
 ```bash
 kubectl get gateway inference-gateway -n "${NAMESPACE}"
@@ -233,7 +220,7 @@ kubectl get gateway inference-gateway -n "${NAMESPACE}"
 
 Success criterion: PROGRAMMED column shows `True`.
 
-### Step 8: Verify the HTTPRoute is accepted
+### Step 7: Verify the HTTPRoute is accepted
 
 `HTTPRoute` has no printer-column status either; read the `Accepted` condition
 under `status.parents`:
@@ -245,7 +232,7 @@ kubectl get httproute "${POOL_NAME}-inference-route" -n "${NAMESPACE}" \
 
 Success criterion: prints `True`.
 
-### Step 9: Smoke-test the coordinator
+### Step 8: Smoke-test the coordinator
 
 Expose the coordinator via port-forward:
 
@@ -373,11 +360,11 @@ server is available.
 - Verify `HF_TOKEN` secret: `kubectl get secret hf-token -n ${NAMESPACE} -o yaml`
 
 **vLLM pod CrashLoopBackOff with a KV-transfer-config error**
-- Confirm the `kv-cache` PVC is `Bound` (Step 5) before checking pod logs.
 - Check logs: `kubectl logs deploy/vllm-p -n ${NAMESPACE}` and
-  `kubectl logs deploy/vllm-d -n ${NAMESPACE}` for `SharedStorageConnector`
-  errors — a common cause is the storage class not supporting
-  `ReadWriteMany`, so both pods cannot mount the volume simultaneously.
+  `kubectl logs deploy/vllm-d -n ${NAMESPACE}` for `NixlConnector` errors — a
+  common cause is the decode pod being unable to reach the prefill pod's
+  `VLLM_NIXL_SIDE_CHANNEL_HOST`/nixl port (5600), e.g. a NetworkPolicy
+  blocking pod-to-pod traffic.
 
 **context-guru pod CrashLoopBackOff**
 - Check logs: `kubectl logs deploy/context-guru -n ${NAMESPACE}`

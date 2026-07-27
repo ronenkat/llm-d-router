@@ -53,8 +53,9 @@ func init() {
 // successful, non-empty response; errors and timeouts are treated as passthrough
 // so that compaction failures never block inference.
 type RequestInlineCompactionStep struct {
-	serviceAddress string
-	client         *http.Client
+	serviceAddress   string
+	client           *http.Client
+	minSizeThreshold int
 }
 
 func NewRequestInlineCompactionStep(_ *gateway.Client, params map[string]any) (pipeline.Step, error) {
@@ -84,6 +85,13 @@ func NewRequestInlineCompactionStep(_ *gateway.Client, params map[string]any) (p
 		return nil, err
 	}
 
+	minSizeThreshold := compactionBodySizeThreshold
+	if v, ok, err := paramInt(params, "min_size_threshold"); err != nil {
+		return nil, err
+	} else if ok {
+		minSizeThreshold = v
+	}
+
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
@@ -95,8 +103,9 @@ func NewRequestInlineCompactionStep(_ *gateway.Client, params map[string]any) (p
 	}
 
 	return &RequestInlineCompactionStep{
-		serviceAddress: address,
-		client:         &http.Client{Timeout: timeout, Transport: transport},
+		serviceAddress:   address,
+		client:           &http.Client{Timeout: timeout, Transport: transport},
+		minSizeThreshold: minSizeThreshold,
 	}, nil
 }
 
@@ -130,7 +139,7 @@ func (s *RequestInlineCompactionStep) Execute(ctx context.Context, reqCtx *pipel
 		return nil
 	}
 
-	if len(body) <= compactionBodySizeThreshold {
+	if len(body) <= s.minSizeThreshold {
 		logger.V(logutil.DEFAULT).Info("skipping: body below size threshold", "size", len(body))
 		return nil
 	}
@@ -140,14 +149,7 @@ func (s *RequestInlineCompactionStep) Execute(ctx context.Context, reqCtx *pipel
 		return nil
 	}
 
-	// Derive the target path from the original request path. isChatCompletions
-	// is already resolved above.
-	targetPath := gateway.PathCompletions
-	if isChatCompletions {
-		targetPath = gateway.PathChatCompletions
-	}
-
-	url := s.serviceAddress + targetPath
+	url := s.serviceAddress
 	logger.V(logutil.DEFAULT).Info("sending request", "url", url, "body_size", len(body))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
