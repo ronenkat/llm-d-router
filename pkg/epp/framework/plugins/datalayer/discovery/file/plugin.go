@@ -48,6 +48,9 @@ type EndpointEntry struct {
 	Address   string            `json:"address"             yaml:"address"`
 	Port      string            `json:"port"                yaml:"port"`
 	Labels    map[string]string `json:"labels,omitempty"    yaml:"labels,omitempty"`
+	// Model is honored only by variants whose endpoints own a model, currently
+	// the multi-cluster discovery. See FileDiscovery.enrich.
+	Model fwkdl.EndpointModel `json:"model,omitzero"      yaml:"model,omitempty"`
 }
 
 // EndpointsFile is the top-level structure of the endpoints YAML/JSON file.
@@ -75,6 +78,11 @@ type FileDiscovery struct {
 	// validateAddress checks an endpoint address. Injected at construction so a
 	// variant can loosen it without load() branching on the plugin type.
 	validateAddress func(string) error
+	// enrich copies entry fields that only some variants own onto the metadata.
+	// Set by the variant's factory, for the same reason as validateAddress: the
+	// pod discovery must not interpret cluster-only fields. Nil when the variant
+	// has nothing to add.
+	enrich func(*fwkdl.EndpointMetadata, *EndpointEntry)
 	// mu guards endpoints, which DumpState reads concurrently with load.
 	mu sync.RWMutex
 	// endpoints is the set of endpoint identities applied to the datastore
@@ -256,7 +264,8 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) error {
 
 	incoming := make(map[types.NamespacedName]struct{}, len(ef.Endpoints))
 	var errs []error
-	for _, e := range ef.Endpoints {
+	for i := range ef.Endpoints {
+		e := &ef.Endpoints[i]
 		if err := f.validateAddress(e.Address); err != nil {
 			errs = append(errs, fmt.Errorf("endpoint %q: %w", e.Name, err))
 			continue
@@ -276,6 +285,9 @@ func (f *FileDiscovery) load(notifier fwkdl.DiscoveryNotifier) error {
 			Port:        e.Port,
 			MetricsHost: net.JoinHostPort(e.Address, e.Port),
 			Labels:      e.Labels,
+		}
+		if f.enrich != nil {
+			f.enrich(meta, e)
 		}
 		incoming[meta.ID] = struct{}{}
 		notifier.Upsert(meta)

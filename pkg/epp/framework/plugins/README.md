@@ -69,7 +69,7 @@ dataLayer:
         - pluginRef: metrics-extractor
 ```
 
-`clusters.yaml` follows the same format as the pod file discovery, except an `address` may be a hostname.
+`clusters.yaml` follows the same format as the pod file discovery, except an `address` may be a hostname and an entry may carry a `model` block naming the model its cluster serves. `model-aware-router` screens candidates by that block; see [its README](requestcontrol/screener/modelaware/README.md).
 
 ## Related Documentation
 

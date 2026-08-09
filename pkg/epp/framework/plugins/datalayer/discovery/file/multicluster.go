@@ -38,7 +38,16 @@ func MultiClusterFactory(name string, parameters *json.Decoder, _ fwkplugin.Hand
 	if err != nil {
 		return nil, err
 	}
+	fd.enrich = applyModel
 	return &multiClusterFileDiscovery{FileDiscovery: fd}, nil
+}
+
+// applyModel carries the entry's model block onto the metadata. A peer cluster's
+// inference pool serves one model, so the cluster endpoint that fronts it can
+// name that model and the groups it belongs to. Entries without a model block
+// stay unconstrained.
+func applyModel(meta *fwkdl.EndpointMetadata, entry *EndpointEntry) {
+	meta.Model = entry.Model.Clone()
 }
 
 // multiClusterFileDiscovery adds cluster-endpoint behavior the stock file discovery does not

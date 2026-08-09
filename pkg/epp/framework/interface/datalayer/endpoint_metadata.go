@@ -19,6 +19,7 @@ package datalayer
 import (
 	"fmt"
 	"maps"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -27,6 +28,69 @@ import (
 // can later move off the Kubernetes-specific type without churning datastore keys.
 // Every discovery source must set it uniquely.
 type ID = types.NamespacedName
+
+// EndpointModel identifies the model an endpoint serves. An endpoint serves at
+// most one model: an endpoint fronting models with different performance
+// characteristics blends their profiles into one signal, which no scorer can
+// separate back out.
+//
+// The zero value means the endpoint declares no model. Such an endpoint is
+// unconstrained, so a discovery source that does not populate this field routes
+// exactly as it did before.
+type EndpointModel struct {
+	// Name is the model identifier the endpoint's server expects in the request body.
+	Name string `json:"name"              yaml:"name"`
+	// Aliases are additional client-facing names that resolve to Name, for callers
+	// that address the model by a name the server does not itself recognize.
+	Aliases []string `json:"aliases,omitempty" yaml:"aliases,omitempty"`
+	// Groups name the sets of interchangeable models this endpoint's model belongs
+	// to, letting a caller ask for a capability instead of a specific model.
+	Groups []string `json:"groups,omitempty"  yaml:"groups,omitempty"`
+}
+
+// Declared reports whether a model was configured for the endpoint.
+func (m *EndpointModel) Declared() bool {
+	return m != nil && m.Name != ""
+}
+
+// Serves reports whether name addresses this model, by canonical name or alias.
+func (m *EndpointModel) Serves(name string) bool {
+	if m == nil || name == "" {
+		return false
+	}
+	return m.Name == name || slices.Contains(m.Aliases, name)
+}
+
+// InGroup reports whether this model belongs to group.
+func (m *EndpointModel) InGroup(group string) bool {
+	if m == nil || group == "" {
+		return false
+	}
+	return slices.Contains(m.Groups, group)
+}
+
+// Clone returns a copy sharing no backing array with m.
+func (m *EndpointModel) Clone() EndpointModel {
+	if m == nil {
+		return EndpointModel{}
+	}
+	return EndpointModel{
+		Name:    m.Name,
+		Aliases: slices.Clone(m.Aliases),
+		Groups:  slices.Clone(m.Groups),
+	}
+}
+
+// Equal reports whether two models are identical. Alias and group order is
+// significant, matching the order the discovery source declared.
+func (m *EndpointModel) Equal(other *EndpointModel) bool {
+	if m == nil || other == nil {
+		return m == other
+	}
+	return m.Name == other.Name &&
+		slices.Equal(m.Aliases, other.Aliases) &&
+		slices.Equal(m.Groups, other.Groups)
+}
 
 // EndpointMetadata describes an inference endpoint.
 type EndpointMetadata struct {
@@ -43,6 +107,9 @@ type EndpointMetadata struct {
 	// RankIndex is this endpoint's position in the pool's TargetPorts,
 	// identifying the pod-local rank in multi-port deployments.
 	RankIndex int
+	// Model is the model this endpoint serves. Populated only by discovery
+	// sources that carry model information; see EndpointModel.
+	Model EndpointModel
 }
 
 // String returns a string representation of the endpoint.
@@ -73,6 +140,7 @@ func (epm *EndpointMetadata) Clone() *EndpointMetadata {
 		MetricsHost: epm.MetricsHost,
 		Labels:      clonedLabels,
 		RankIndex:   epm.RankIndex,
+		Model:       epm.Model.Clone(),
 	}
 }
 
@@ -89,7 +157,16 @@ func (epm *EndpointMetadata) Equal(other *EndpointMetadata) bool {
 		epm.Port == other.Port &&
 		epm.MetricsHost == other.MetricsHost &&
 		epm.RankIndex == other.RankIndex &&
+		epm.Model.Equal(&other.Model) &&
 		maps.Equal(epm.Labels, other.Labels)
+}
+
+// GetModel returns the model this endpoint serves.
+func (epm *EndpointMetadata) GetModel() EndpointModel {
+	if epm == nil {
+		return EndpointModel{}
+	}
+	return epm.Model
 }
 
 // GetRankIndex returns the rank index of this endpoint within the pool's
