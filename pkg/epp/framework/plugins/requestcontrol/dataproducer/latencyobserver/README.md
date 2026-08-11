@@ -1,43 +1,35 @@
 # Latency Observer Producer (`latency-observer-producer`)
 
-
-Observes each endpoint's actual TTFTs and publishes a small `TTFTPercentiles` snapshot to the
-endpoint's attribute store every `intervalDuration`. The
-[latency-observation scorer](../../../scheduling/scorer/latencyobservation/README.md) consumes that snapshot to predict
-TTFT under load; this package only measures and summarises — it carries no prediction formula of its
-own.
+A black-box observer that producer latency data for a black-box latency scorer.
+It tracks requests and responses and publishes a small latency snapshot for TTFT percentiles thar are used by the scorer components.
+It does not have a dependency on polling data from the endpoints.
 
 ## Motivation
 
-The [latency-observation scorer](../../../scheduling/scorer/latencyobservation/README.md) routes each request to
-whichever endpoint is predicted to give the best TTFT under its *current* load, e.g. offloading from
-a saturated deployment to an idle one. To predict TTFT at an arbitrary load it interpolates between
-a handful of anchor points: an estimated load-invariant floor, plus TTFT/in-flight pairs at two
-operating percentiles. This producer exists to measure and publish exactly those anchor points, so
-measurement and prediction stay in separate packages.
+Expected latency is an important factor in picking the endpoint for serving a request. To support wieghting in latency decision the [latency-observation scorer](../../../scheduling/scorer/latencyobservation/README.md) provide a relative score to every endpoint based on a TTFT latency prediction under its *current* load.
+The scorer uses a TTFT latency curve taking into account how many requests are already inflight when a new one arrives. The scorer uses a linear interpolation between measured load points.
+The producer's job is to find those two points
+from traffic alone.
+The observer data producer computes three anchor points: low-load, medium-load and average-load latency data points to be used by the scorer for linear interpolation between the anchor points to predict the current request TTFT.
 
-Unlike every other load-aware signal in EPP, nothing here is scraped from the endpoint — the only
-input is the endpoint's own response. That is what lets it rank endpoints that expose no metrics at
-all.
+The black-box apparoch support cases where scrapping metrics from the endpoints is not feasible.
 
-## How it works
+## Architecture
 
-EPP has no data source that watches traffic, so measurement happens in the request-control hooks
-while the result is published as a datalayer attribute:
+The data producer adopts an observer pattern, passivly collecting metrics about the request/response traffic. It captures the latency in a sliding window and compute window-based percentiles to support the scorer.
+It is based on the request-control hooks and publishes statistics as a datalayer attribute:
 
 | hook | what it does |
 |---|---|
-| `Produce` | records each candidate's live in-flight count, before this request is added to it |
-| `PreRequest` | the winner is known — pins its count and starts the clock |
-| `ResponseBody`, first chunk | TTFT observed; appended to that endpoint's window |
+| `Produce` | Pull endpoint precentiles to enable a scoring decision |
+| `PreRequest` | Record the endpoint decision to enable capturing endpoint statistics |
+| `ResponseBody`, first chunk | capture TTFT and appends to that endpoint's observation window |
 | background ticker | every `intervalDuration`, recomputes the percentiles and publishes |
 
-In-flight is read in `Produce` rather than `PreRequest` because `InFlightLoad` is a live view of
-`inflight-load-producer`'s counters, and that producer increments them in its *own* `PreRequest`.
-Hook order between plugins is undefined, so reading there would include or exclude this very request
-depending on registration order. `Produce` is DAG-ordered, so the captured value is well defined.
+The latency producer leverages in-flight request count leveraging the `inflight-load-producer`'s counters.
+The count is read in `Produce` rather than `PreRequest` as the count should reflect the information captured during decision (i.e., when the scorer run).
 
-The snapshot is exposed through a `DynamicAttribute` attached once per endpoint, so each flush swaps
+The producer latency snapshot is exposed through a `DynamicAttribute` attached once per endpoint, so each flush swaps
 a pointer rather than writing the attribute map.
 
 ## Streaming responses only
@@ -50,52 +42,44 @@ A deployment whose responses are not streamed therefore produces no observations
 stays cold, and the scorer scores them all equally. That is correct, but it means the plugin
 contributes nothing there.
 
+## Percentile computation
+
+The producer collects request latencies for each endpoint. It uses a **sliding window** to keep the latest request TTFT latency and the assoctaed inflight load for the latency.
+
+The producer compute load metrics by scanning the sliding window and filtering requests by age (configured by `maxObservationAge`) and total number of requests (configured by `maxRequests`).
+Together, both reflect current behaviour and not stale metrics.
+The computed load metrics are an **average-load** (by default the P50 TTFT percentile) and **medium-load** (P25 precentile by default),
+In addition, the producer records the inflight load by capturing
+the infligt load for the load points - the recored load is computed by 
+averaging over the `[p-10, p+10]` percentile band around it. 
+
+The above capture under-load operation, Now lets describe how we capture no-load to low-load latencies, by collecting long-term statistic, rather than recent statistics.
+The producer capture the P10 percentile of the recent sliding window periodically, which is defined by `bucketDuration`. At such internals it captures the low latency and inflight load during the window. The P10 percentile is stored in a **long-term history window**. The history window reflects the endpoint latencies when not under load. The history window is bound in size, and hence trimmed by removing the maximal values (not old) when full.
+We use the P10 percentile over the history window as the latency depicting low-loads.
+
+All three are recomputed by a background ticker once per `intervalDuration` and published as one
+snapshot, so no request pays for the work and an endpoint that goes quiet ages its window out rather
+than freezing on stale anchors — while its long-term baseline survives the lull untouched.
+The snapshot indicated the recency of the information and use a thershold (`minRequests`) when making a scoring decision.
+
+## Load confidence
+
+To guard aginst cases where there is not enough recent information to produce a percentiles, the producer
+checks that there are **at least `MinRequests` observations**. If not enough requests the TTFT is predict to
+zero, which in turn, triggers the scorer exploration logic (details available in the scorer).
+
 ## Published fields
 
 | Field | Meaning |
 |---|---|
-| `P10LowTTFT` | load-invariant service floor (see below) |
-| `P10TTFT` | 10th percentile TTFT over the short window (floor fallback) |
-| `LowTTFT`, `HighTTFT` | TTFT at the low / high operating percentiles (default P25 / P50) — the scorer's two anchors |
-| `InflightAtLow` | average in-flight-at-dispatch in the band around `lowPercentile` |
-| `InflightAtHigh` | average in-flight-at-dispatch in the band around `highPercentile` |
-| `RecentN` | observation count in the capped short window |
+| `P10LowTTFT` (rename to `LongTermLowLoadTTFT`) | load-invariant service floor (see below) |
+| `P10TTFT` (rename to `WindowLowLoadTTFT`| 10th percentile TTFT over the short window (floor fallback) |
+| `LowTTFT`, `HighTTFT` (rename to `mediumLoadTTFT` and `AverageLoadTTFT`| TTFT at the medium / average operating percentiles (default P25 / P50) — the scorer's two anchors |
+| `InflightAtLow` (rename to `InflightAtMedium`)| average in-flight-at-dispatch in the band around `mediumPercentile` |
+| `InflightAtHigh` (rename to `InflightAtAverage`)| average in-flight-at-dispatch in the band around `AveragePercentile` |
+| `RecentN` (rename to `RecentRequestCount`)| observation count in the capped short window |
 | `Observations` | cumulative observations that have fed the floor (gates `Floor()`) |
 | `MinRequests` | trust threshold, copied from config so the scorer needs no separate param |
-
-Two internal structures produce these:
-
-**Short window** (`maxObservationAge` / `maxRequests`, kept responsive) — a value-sorted, capped,
-age-bounded snapshot of recent observations. It yields `P25`, `P50`, `P10`, and the two banded
-in-flight averages. Averaging in-flight over a percentile band rather than a single observation
-stabilises the operating-point estimate.
-
-**Bucket history** (long-term) — produces the floor.
-
-## The floor (`P10Low`)
-
-Every TTFT decomposes as `TTFT = prefill_time + queue_wait`. Prefill time does not change with queue
-depth, so a low percentile of TTFT recovers the hardware-bound prefill floor. Computing it robustly:
-
-- once per `bucketDuration`, record the **P10 TTFT of that bucket** into a bounded history;
-- `P10Low` is the **P10 of that history**;
-- when the history is full (`bucketHistorySize` entries) the **largest** entry is evicted — not the
-  oldest — so a single anomalously slow bucket never sticks.
-
-Because the history spans both idle and busy buckets, taking a low percentile of it locks onto the
-idle buckets (the true floor) instead of drifting up with recent load — it is load-invariant. Only
-the slowest entry is evicted: the floor is already a low percentile of this history, so dropping
-the fastest as well would discard the samples it reads and let it drift upward through a long
-high-load period.
-
-### Sample guard
-
-`Floor()` returns **0 until at least `MinRequests` observations have fed it**, and only then the real
-`P10Low` (or `P10` before the history fills). An endpoint with a handful of observations publishes a
-floor that is percentile-noise from cold-start requests — a genuine idle TTFT of ~0.037 s can read as
-0.56 s from two or three samples. Returning that would make a barely-observed endpoint look
-confidently slow. Returning 0 instead makes the scorer treat it as **cold**; the scorer's exploration
-then sends it calibration probes until it crosses `MinRequests`.
 
 ## Parameters
 
