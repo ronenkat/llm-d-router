@@ -215,7 +215,7 @@ func family(extra uint64, pairs ...float64) *dto.MetricFamily {
 	h.Bucket = append(h.Bucket, &dto.Bucket{UpperBound: proto.Float64(math.Inf(1)), CumulativeCount: proto.Uint64(cumulative)})
 	h.SampleCount = proto.Uint64(cumulative)
 	return &dto.MetricFamily{
-		Name:   proto.String(promptTokensFamily),
+		Name:   proto.String(promptLengthFamily),
 		Type:   dto.MetricType_HISTOGRAM.Enum(),
 		Metric: []*dto.Metric{{Histogram: h}},
 	}
@@ -252,7 +252,7 @@ func TestNewHistogramSumsSeries(t *testing.T) {
 func scrape(t *testing.T, p *LengthClass, meta *fwkdl.EndpointMetadata, f *dto.MetricFamily) {
 	t.Helper()
 	require.NoError(t, p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-		Payload:  sourcemetrics.PrometheusMetricMap{promptTokensFamily: f},
+		Payload:  sourcemetrics.PrometheusMetricMap{promptLengthFamily: f},
 		Endpoint: fwkdl.NewEndpoint(meta, nil),
 	}))
 }
@@ -386,7 +386,7 @@ func TestExtractWithoutHistogram(t *testing.T) {
 		Payload:  sourcemetrics.PrometheusMetricMap{},
 		Endpoint: fwkdl.NewEndpoint(metadata("a", nil), nil),
 	})
-	require.ErrorContains(t, err, promptTokensFamily)
+	require.ErrorContains(t, err, promptLengthFamily)
 }
 
 func TestWarnsOnceWithoutScrapes(t *testing.T) {
@@ -414,7 +414,7 @@ func TestScoreDuringUpdates(t *testing.T) {
 			meta := metadata(fmt.Sprintf("pod-%d", worker), nil)
 			for i := range 200 {
 				_ = p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-					Payload:  sourcemetrics.PrometheusMetricMap{promptTokensFamily: family(0, 1000, float64(2000*(i+1)))},
+					Payload:  sourcemetrics.PrometheusMetricMap{promptLengthFamily: family(0, 1000, float64(2000*(i+1)))},
 					Endpoint: fwkdl.NewEndpoint(meta, nil),
 				})
 			}

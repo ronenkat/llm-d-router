@@ -49,7 +49,7 @@ const (
 	classShort = "short"
 	classLong  = "long"
 
-	promptTokensFamily = "vllm:request_prompt_tokens"
+	promptLengthFamily = "vllm:request_prompt_tokens"
 
 	defaultThresholdPercentile = 50
 	defaultUpdateInterval      = 10 * time.Minute
@@ -167,7 +167,7 @@ func (p *LengthClass) Consumes() plugin.DataDependencies {
 
 // MetricFamilies returns the prompt length histogram.
 func (p *LengthClass) MetricFamilies() []string {
-	return []string{promptTokensFamily}
+	return []string{promptLengthFamily}
 }
 
 // Extract records the prompt length histogram of a decode endpoint, and
@@ -181,9 +181,9 @@ func (p *LengthClass) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 	case bylabel.RolePrefill, bylabel.RoleEncode, bylabel.RoleEncodePrefill:
 		return nil
 	}
-	family, ok := in.Payload[promptTokensFamily]
+	family, ok := in.Payload[promptLengthFamily]
 	if !ok {
-		return fmt.Errorf("metric family %q not found", promptTokensFamily)
+		return fmt.Errorf("metric family %q not found", promptLengthFamily)
 	}
 	p.scraped.Store(true)
 
