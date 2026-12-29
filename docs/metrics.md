@@ -937,6 +937,16 @@ which startup accepts because the dependency is optional.
 `self`, `no-lead` and `below-floor` occur whether or not the selected endpoint is in the filter's sticky set,
 so `p2p_outcome` does not show whether a `load_override` moved the request off it.
 
+### Length class
+
+Source: `pkg/epp/framework/plugins/scheduling/scorer/lengthclass/metrics.go`
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `llm_d_epp_length_class_threshold_tokens` | Gauge | `plugin_name` | Longest prompt, in tokens, that the length-class scorer treats as short. Absent until the first threshold is computed. |
+| `llm_d_epp_length_class_endpoints` | Gauge | `plugin_name`, `class` | Decode endpoints scraped in the last 5 minutes, by length class (`short`, `long`). |
+| `llm_d_epp_length_class_requests_total` | Counter | `plugin_name`, `request_class`, `both_allowed` | Requests scored, by request class (`short`, `long`, `unknown`) and whether both endpoint classes were allowed. A request is `unknown` when its prompt length is not known or no threshold has been computed yet. |
+
 ### Token producer render
 
 These metrics belong to the `token-producer` when it uses the vLLM render backend. The metric
