@@ -223,7 +223,7 @@ func (p *LengthClass) Score(ctx context.Context, request *scheduling.InferenceRe
 		return scores
 	}
 
-	short := float64(length) <= threshold
+	short := length <= threshold
 	bothAllowed := short && p.shortOverloaded(endpoints)
 	for _, endpoint := range endpoints {
 		if bothAllowed || isShort(endpoint.GetMetadata()) == short {
@@ -272,11 +272,14 @@ func (p *LengthClass) checkScraped(ctx context.Context) {
 	})
 }
 
-func promptLength(request *scheduling.InferenceRequest) int {
+// promptLength returns the length of the longest prompt in engine tokens, 0 when
+// unknown. Engines observe each prompt of a multi-prompt request separately.
+func promptLength(request *scheduling.InferenceRequest) float64 {
 	if request == nil || request.Body == nil {
 		return 0
 	}
-	return request.Body.TokenizedRequest.TokenCount()
+	tokenized := request.Body.TokenizedRequest
+	return float64(tokenized.MaxPromptTokenCount()) * tokenized.EffectivePromptTokenScale()
 }
 
 func isShort(meta *fwkdl.EndpointMetadata) bool {

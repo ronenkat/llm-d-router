@@ -9,7 +9,8 @@ plugin is a scorer and a metrics extractor.
 - An endpoint is short when its pod has the label
   `llm-d.ai/length-class: short`. Every other endpoint is long.
 - A request is short when its prompt has at most `T` tokens. `T` is a
-  percentile of the prompt lengths that the decode endpoints observed.
+  percentile of the prompt lengths that the decode endpoints observed. For a
+  request with several prompts, the longest one counts.
 
 | Request | Endpoints that score 1 |
 |---|---|

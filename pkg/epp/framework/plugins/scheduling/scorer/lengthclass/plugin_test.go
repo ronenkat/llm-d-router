@@ -154,6 +154,34 @@ func TestScoreReadsNamedInFlightLoadProducer(t *testing.T) {
 	assert.Equal(t, []float64{1, 1}, scoresOf(p, t, requestOf(100), endpoints))
 }
 
+func TestScorePromptLength(t *testing.T) {
+	prompt := func(tokens int) fwkrequest.PromptTokens {
+		return fwkrequest.PromptTokens{TokenIDs: make([]uint32, tokens)}
+	}
+	short, long := []float64{1, 0}, []float64{0, 1}
+	tests := []struct {
+		name    string
+		scale   float64
+		prompts []fwkrequest.PromptTokens
+		want    []float64
+	}{
+		{"scale_unset", 0, []fwkrequest.PromptTokens{prompt(testThreshold)}, short},
+		{"scaled_up", 2, []fwkrequest.PromptTokens{prompt(testThreshold/2 + 1)}, long},
+		{"scaled_down", 0.5, []fwkrequest.PromptTokens{prompt(2 * testThreshold)}, short},
+		{"prompts_are_not_added_up", 0, []fwkrequest.PromptTokens{prompt(testThreshold), prompt(testThreshold)}, short},
+		{"longest_prompt_decides", 0, []fwkrequest.PromptTokens{prompt(1), prompt(testThreshold + 1)}, long},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := withThreshold(t, `{}`)
+			request := &scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: tt.prompts, PromptTokenScale: tt.scale},
+			}}
+			assert.Equal(t, tt.want, scoresOf(p, t, request, candidates(load{classShort, 0}, load{classLong, 0})))
+		})
+	}
+}
+
 func TestScoreBeforeThreshold(t *testing.T) {
 	p := newTestPlugin(t, `{}`)
 	for _, tokens := range []int{1, 1000000} {
