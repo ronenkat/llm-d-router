@@ -98,6 +98,12 @@ List the plugin in a scheduling profile and under the extractors of a
 `metrics-data-source`. Without the second entry, `T` is never computed and all
 endpoints score 1.
 
+Give the plugin its own source, because the core metrics are scraped far more
+often than the prompt lengths change. The EPP adds the core metrics source by
+default only when the configuration has no `metrics-data-source`, so list that one
+too. Without it, queue depth and KV cache usage are never collected, and the
+default saturation detector treats the endpoints as saturated.
+
 Set the weight to 1 plus the sum of the weights of the other scorers in the
 profile. With a lower weight, a cached prefix or a load difference can outweigh
 the length class.
@@ -108,6 +114,8 @@ kind: EndpointPickerConfig
 plugins:
   - type: length-class-scorer
     name: decode-length-class
+  - type: metrics-data-source
+  - type: core-metrics-extractor
   - type: metrics-data-source
     name: isl-metrics-source
     parameters:
@@ -129,6 +137,9 @@ schedulingProfiles:
       - pluginRef: max-score-picker
 dataLayer:
   sources:
+    - pluginRef: metrics-data-source
+      extractors:
+        - pluginRef: core-metrics-extractor
     - pluginRef: isl-metrics-source
       extractors:
         - pluginRef: decode-length-class

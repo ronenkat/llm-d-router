@@ -131,6 +131,20 @@ logs a warning, once per pod, that the index covers the HBM tier only.
 | --- | --- |
 | vLLM | `vllm:kv_offload_total_bytes_total`. The `OffloadingConnector` registers it at zero on startup, so a zero value does not count. |
 
+### PromptLength (optional)
+
+The number of prompt tokens of each finished request.
+
+- **Type:** Histogram
+- **Required by:** `length-class-scorer`, from the endpoints that decode
+
+| Model server | Metric | Notes |
+| --- | --- | --- |
+| vLLM | `vllm:request_prompt_tokens` | |
+| SGLang | `sglang:prompt_tokens_histogram` | With `--enable-metrics`. The series appears when the first request has finished. |
+
+For other model servers, set the metric name in the `promptLengthMetrics` parameter of the plugin.
+
 ## LoRA Adapter Serving
 
 **Required by:** `lora-affinity-scorer`; `lora-residency-scorer` reads only `max_lora` and `running_lora_adapters`
