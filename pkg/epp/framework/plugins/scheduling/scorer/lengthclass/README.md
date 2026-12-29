@@ -1,6 +1,6 @@
 # Length Class Scorer
 
-**Type:** `length-class`
+**Type:** `length-class-scorer`
 
 Keeps short and long requests on separate groups of decode endpoints, so that
 the decode steps of short requests are not slowed down by long contexts. The
@@ -83,7 +83,7 @@ the length class.
 apiVersion: llm-d.ai/v1
 kind: EndpointPickerConfig
 plugins:
-  - type: length-class
+  - type: length-class-scorer
     name: decode-length-class
   - type: metrics-data-source
     name: isl-metrics-source

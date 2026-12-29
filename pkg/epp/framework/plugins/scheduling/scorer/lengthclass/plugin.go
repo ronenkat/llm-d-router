@@ -41,7 +41,7 @@ import (
 
 const (
 	// PluginType is the type of the length-class scorer.
-	PluginType = "length-class"
+	PluginType = "length-class-scorer"
 
 	// ClassLabel is the pod label that marks the endpoints of a short group.
 	ClassLabel = "llm-d.ai/length-class"
