@@ -374,6 +374,32 @@ func TestThresholdWithRemovedAndAddedEndpoints(t *testing.T) {
 	})
 }
 
+func TestReturningEndpointAddsOnlyNewRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPlugin(t, `{}`)
+		stays, returns := metadata("a", nil), metadata("b", nil)
+		// b served 100000 short requests in the past. All current ones are long.
+		scrape(t, p, stays, family(0, 1000, 0, 2000, 200000))
+		scrape(t, p, returns, family(0, 1000, 100000, 2000, 0))
+		time.Sleep(startupDelay)
+		scrape(t, p, stays, family(0, 1000, 0, 2000, 200000))
+		require.NotZero(t, thresholdOf(p))
+
+		// b is away long enough for its series to be dropped.
+		for i := range 2 {
+			time.Sleep(defaultUpdateInterval)
+			scrape(t, p, stays, family(0, 1000, 0, 2000, float64(201000+1000*i)))
+			require.InDelta(t, 1500, thresholdOf(p), 1e-9)
+		}
+		require.Len(t, p.tracker.series, 1)
+
+		scrape(t, p, returns, family(0, 1000, 100000, 2000, 0))
+		time.Sleep(defaultUpdateInterval)
+		scrape(t, p, returns, family(0, 1000, 100000, 2000, 1000))
+		assert.InDelta(t, 1500, thresholdOf(p), 1e-9, "old requests counted as new")
+	})
+}
+
 func TestEndpointsCountedBetweenScrapes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newTestPlugin(t, `{}`)

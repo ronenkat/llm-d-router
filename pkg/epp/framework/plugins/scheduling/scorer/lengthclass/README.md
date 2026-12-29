@@ -36,7 +36,9 @@ that holds the percentile.
 - The first value is computed at the first scrape that is at least 30 seconds, or
   `updateInterval` if that is shorter, after the initial one. It uses the counts
   since the engines started.
-- Each later value uses the requests that finished since the last update.
+- Each later value uses the requests that finished since the last update. For an
+  endpoint that is added or comes back, only requests after its first scrape
+  count.
 - With fewer than 1000 new requests, `T` is kept and the counts accumulate.
 
 The counts are cumulative, so the `interval` of the metrics source can be much

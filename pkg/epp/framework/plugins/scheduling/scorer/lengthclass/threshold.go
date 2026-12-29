@@ -95,6 +95,11 @@ func (t *tracker) observe(meta *fwkdl.EndpointMetadata, h histogram) (short, lon
 	s, ok := t.series[address]
 	if !ok {
 		s = &series{}
+		if !t.lastUpdate.IsZero() {
+			// The endpoint may be back after its series was dropped, so its counts
+			// so far are not new traffic.
+			s.previous = h
+		}
 		t.series[address] = s
 	}
 	s.latest, s.lastScrape = h, now
