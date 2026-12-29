@@ -893,6 +893,7 @@ func (d *Director) prepareRequest(ctx context.Context, reqCtx *handlers.RequestC
 		}
 		reqCtx.TargetEndpointScores = scores
 	}
+	logger.V(logutil.DEFAULT).Info("Request scheduled", "endpoint", multiEndpointString, "scores", reqCtx.TargetEndpointScores)
 
 	if err := d.runPreRequestPlugins(ctx, reqCtx.SchedulingRequest, result); err != nil {
 		// Preserve a typed errcommon.Error from a single failing plugin so its

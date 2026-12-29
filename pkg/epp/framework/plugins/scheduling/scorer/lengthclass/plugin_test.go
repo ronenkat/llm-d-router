@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -37,13 +38,19 @@ import (
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
-const testThreshold = 10000
+const (
+	testThreshold = 10000
+
+	vllmFamily   = "vllm:request_prompt_tokens"
+	sglangFamily = "sglang:prompt_tokens_histogram"
+)
 
 func newTestPlugin(t *testing.T, params string) *LengthClass {
 	t.Helper()
@@ -143,6 +150,42 @@ func TestScore(t *testing.T) {
 	}
 }
 
+func TestScoreReadsNamedInFlightLoadProducer(t *testing.T) {
+	p := withThreshold(t, `{"inFlightLoadProducerName": "decode-load"}`)
+	key := attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName("decode-load")
+	assert.Contains(t, p.Consumes().Required, key)
+	assert.NotContains(t, p.Consumes().Required, attrconcurrency.InFlightLoadDataKey)
+
+	endpoints := candidates(load{classShort, 0}, load{classLong, 0})
+	endpoints[0].Put(key, &attrconcurrency.InFlightLoad{Requests: 16})
+	assert.Equal(t, []float64{1, 1}, scoresOf(p, t, requestOf(100), endpoints))
+}
+
+func TestScorePromptLength(t *testing.T) {
+	prompt := func(tokens int) fwkrequest.PromptTokens {
+		return fwkrequest.PromptTokens{TokenIDs: make([]uint32, tokens)}
+	}
+	short, long := []float64{1, 0}, []float64{0, 1}
+	tests := []struct {
+		name    string
+		prompts []fwkrequest.PromptTokens
+		want    []float64
+	}{
+		{"at_threshold", []fwkrequest.PromptTokens{prompt(testThreshold)}, short},
+		{"prompts_are_not_added_up", []fwkrequest.PromptTokens{prompt(testThreshold), prompt(testThreshold)}, short},
+		{"longest_prompt_decides", []fwkrequest.PromptTokens{prompt(1), prompt(testThreshold + 1)}, long},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := withThreshold(t, `{}`)
+			request := &scheduling.InferenceRequest{Body: &fwkrequest.InferenceRequestBody{
+				TokenizedRequest: &fwkrequest.TokenizedRequest{Prompts: tt.prompts},
+			}}
+			assert.Equal(t, tt.want, scoresOf(p, t, request, candidates(load{classShort, 0}, load{classLong, 0})))
+		})
+	}
+}
+
 func TestScoreBeforeThreshold(t *testing.T) {
 	p := newTestPlugin(t, `{}`)
 	for _, tokens := range []int{1, 1000000} {
@@ -162,6 +205,7 @@ func TestScoreCountsRequests(t *testing.T) {
 		{"short", 100, 0, classShort, "false"},
 		{"short_spilled", 100, 16, classShort, "true"},
 		{"long", testThreshold + 1, 0, classLong, "false"},
+		{"unknown", 0, 0, classUnknown, "true"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -179,7 +223,7 @@ func TestFactoryDefaults(t *testing.T) {
 	require.NoError(t, err)
 	got := p.(*LengthClass)
 	assert.Equal(t, 50.0, got.tracker.percentile)
-	assert.Equal(t, 10*time.Minute, got.updateInterval)
+	assert.Equal(t, 60*time.Minute, got.updateInterval)
 	assert.Equal(t, 4.0, got.loadLead)
 	assert.Equal(t, 4.0, got.loadRatio)
 }
@@ -192,6 +236,7 @@ func TestFactoryRejects(t *testing.T) {
 		{"interval_malformed", `{"updateInterval": "soon"}`, "updateInterval"},
 		{"load_lead_zero", `{"loadLead": 0}`, "loadLead"},
 		{"load_ratio_below_one", `{"loadRatio": 0.5}`, "loadRatio"},
+		{"empty_metric_name", `{"promptLengthMetrics": [""]}`, "promptLengthMetrics"},
 		{"wrong_type", `{"loadRatio": "four"}`, "loadRatio"},
 	}
 	for _, tt := range tests {
@@ -215,7 +260,7 @@ func family(extra uint64, pairs ...float64) *dto.MetricFamily {
 	h.Bucket = append(h.Bucket, &dto.Bucket{UpperBound: proto.Float64(math.Inf(1)), CumulativeCount: proto.Uint64(cumulative)})
 	h.SampleCount = proto.Uint64(cumulative)
 	return &dto.MetricFamily{
-		Name:   proto.String(promptLengthFamily),
+		Name:   proto.String(vllmFamily),
 		Type:   dto.MetricType_HISTOGRAM.Enum(),
 		Metric: []*dto.Metric{{Histogram: h}},
 	}
@@ -243,18 +288,34 @@ func TestPercentile(t *testing.T) {
 	}
 }
 
+func TestPercentileOfDifferentBuckets(t *testing.T) {
+	// A few requests in narrow buckets must not move those in the wide one.
+	h := newHistogram(family(0, 5000, 0, 10000, 1000))
+	h.addSince(newHistogram(family(0, 5000, 0, 6000, 10, 10000, 0)), nil)
+	assert.InDelta(t, 7475, h.percentile(50), 1)
+
+	h = newHistogram(family(0, 100, 100))
+	h.addSince(newHistogram(family(0, 50, 100, 100, 0)), nil)
+	assert.InDelta(t, 100.0/3, h.percentile(50), 1e-9)
+}
+
 func TestNewHistogramSumsSeries(t *testing.T) {
 	f := family(1, 10, 2, 20, 3)
 	f.Metric = append(f.Metric, family(4, 10, 5, 20, 6).Metric...)
-	assert.Equal(t, histogram{10: 7, 20: 9, math.Inf(1): 5}, newHistogram(f))
+	assert.Equal(t, histogram{{0, 10}: 7, {10, 20}: 9, {20, math.Inf(1)}: 5}, newHistogram(f))
 }
 
 func scrape(t *testing.T, p *LengthClass, meta *fwkdl.EndpointMetadata, f *dto.MetricFamily) {
 	t.Helper()
 	require.NoError(t, p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-		Payload:  sourcemetrics.PrometheusMetricMap{promptLengthFamily: f},
+		Payload:  sourcemetrics.PrometheusMetricMap{vllmFamily: f},
 		Endpoint: fwkdl.NewEndpoint(meta, nil),
 	}))
+}
+
+func endpointsOf(p *LengthClass) [2]int {
+	short, long := p.tracker.countEndpoints()
+	return [2]int{short, long}
 }
 
 func thresholdOf(p *LengthClass) float64 {
@@ -330,9 +391,88 @@ func TestThresholdWithRemovedAndAddedEndpoints(t *testing.T) {
 		}
 		assert.InDelta(t, 1500, thresholdOf(p), 1e-9)
 		assert.Len(t, p.tracker.series, 1, "removed endpoint is still tracked")
+		assert.Equal(t, [2]int{0, 1}, endpointsOf(p))
 		assert.Len(t, p.tracker.endpoints, 1, "removed endpoint is still tracked")
-		assert.Equal(t, 1.0, testutil.ToFloat64(classEndpoints.WithLabelValues(p.typedName.Name, classLong)))
 	})
+}
+
+func TestReturningEndpointAddsOnlyNewRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPlugin(t, `{}`)
+		stays, returns := metadata("a", nil), metadata("b", nil)
+		// b served 100000 short requests in the past. All current ones are long.
+		scrape(t, p, stays, family(0, 1000, 0, 2000, 200000))
+		scrape(t, p, returns, family(0, 1000, 100000, 2000, 0))
+		time.Sleep(startupDelay)
+		scrape(t, p, stays, family(0, 1000, 0, 2000, 200000))
+		require.NotZero(t, thresholdOf(p))
+
+		// b is away long enough for its series to be dropped.
+		for i := range 2 {
+			time.Sleep(defaultUpdateInterval)
+			scrape(t, p, stays, family(0, 1000, 0, 2000, float64(201000+1000*i)))
+			require.InDelta(t, 1500, thresholdOf(p), 1e-9)
+		}
+		require.Len(t, p.tracker.series, 1)
+
+		scrape(t, p, returns, family(0, 1000, 100000, 2000, 0))
+		time.Sleep(defaultUpdateInterval)
+		scrape(t, p, returns, family(0, 1000, 100000, 2000, 1000))
+		assert.InDelta(t, 1500, thresholdOf(p), 1e-9, "old requests counted as new")
+	})
+}
+
+func TestEndpointsCountedBetweenScrapes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPlugin(t, `{}`)
+		f := family(0, 1000, 10)
+		scrape(t, p, metadata("a", nil), f)
+		scrape(t, p, metadata("b", nil), f)
+		// Every scrape of a sees b at its oldest, just over a minute ago.
+		for range 3 {
+			time.Sleep(time.Minute + time.Second)
+			scrape(t, p, metadata("a", nil), f)
+			assert.Equal(t, [2]int{0, 2}, endpointsOf(p))
+			scrape(t, p, metadata("b", nil), f)
+		}
+	})
+}
+
+func TestEndpointCollector(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		collected := func(c *endpointCollector, short, long int) error {
+			return testutil.CollectAndCompare(c, strings.NewReader(fmt.Sprintf(`
+# HELP llm_d_epp_length_class_endpoints [ALPHA] Decode endpoints scraped in the last 5 minutes, by length class.
+# TYPE llm_d_epp_length_class_endpoints gauge
+llm_d_epp_length_class_endpoints{class="long",plugin_name="scorer"} %d
+llm_d_epp_length_class_endpoints{class="short",plugin_name="scorer"} %d
+`, long, short)))
+		}
+		c := newEndpointCollector()
+		c.add("scorer", newTestPlugin(t, `{}`).tracker)
+		p := newTestPlugin(t, `{}`)
+		c.add("scorer", p.tracker) // replaces the first instance
+		require.NoError(t, collected(c, 0, 0))
+
+		scrape(t, p, metadata("a", map[string]string{ClassLabel: classShort}), family(0, 1000, 10))
+		scrape(t, p, metadata("b", nil), family(0, 1000, 10))
+		scrape(t, p, metadata("c", nil), family(0, 1000, 10))
+		require.NoError(t, collected(c, 1, 2))
+
+		time.Sleep(endpointExpiry + time.Second)
+		require.NoError(t, collected(c, 0, 0), "endpoints count although scraping stopped")
+	})
+}
+
+func TestFactoryRegistersMetricsOnce(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	handle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(registry))
+	for _, name := range []string{"one", "two", "one"} {
+		_, err := Factory(name, nil, handle)
+		require.NoError(t, err)
+	}
+	_, err := registry.Gather()
+	require.NoError(t, err)
 }
 
 func TestSharedMetricsAddressCountsOnce(t *testing.T) {
@@ -352,7 +492,6 @@ func TestSharedMetricsAddressCountsOnce(t *testing.T) {
 func TestRelabelKeepsThreshold(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newTestPlugin(t, `{}`)
-		name := p.typedName.Name
 		f := family(0, 1000, 1000, 2000, 1000)
 		scrape(t, p, metadata("a", nil), f)
 		scrape(t, p, metadata("b", nil), f)
@@ -360,12 +499,11 @@ func TestRelabelKeepsThreshold(t *testing.T) {
 		scrape(t, p, metadata("a", nil), f)
 		before := thresholdOf(p)
 		require.NotZero(t, before)
-		assert.Equal(t, 0.0, testutil.ToFloat64(classEndpoints.WithLabelValues(name, classShort)))
+		assert.Equal(t, [2]int{0, 2}, endpointsOf(p))
 
 		scrape(t, p, metadata("a", map[string]string{ClassLabel: classShort}), f)
 		assert.Equal(t, before, thresholdOf(p))
-		assert.Equal(t, 1.0, testutil.ToFloat64(classEndpoints.WithLabelValues(name, classShort)))
-		assert.Equal(t, 1.0, testutil.ToFloat64(classEndpoints.WithLabelValues(name, classLong)))
+		assert.Equal(t, [2]int{1, 1}, endpointsOf(p))
 	})
 }
 
@@ -380,28 +518,92 @@ func TestExtractSkipsEndpointsThatDoNotDecode(t *testing.T) {
 	}
 }
 
-func TestExtractWithoutHistogram(t *testing.T) {
-	p := newTestPlugin(t, `{}`)
-	err := p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-		Payload:  sourcemetrics.PrometheusMetricMap{},
-		Endpoint: fwkdl.NewEndpoint(metadata("a", nil), nil),
+func extract(t *testing.T, p *LengthClass, name string, payload sourcemetrics.PrometheusMetricMap) error {
+	t.Helper()
+	return p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+		Payload:  payload,
+		Endpoint: fwkdl.NewEndpoint(metadata(name, nil), nil),
 	})
-	require.ErrorContains(t, err, promptLengthFamily)
 }
 
-func TestWarnsOnceWithoutScrapes(t *testing.T) {
+func TestExtractFindsHistogram(t *testing.T) {
+	wanted, other := family(0, 1000, 1000), family(0, 1000, 0, 2000, 1000)
+	tests := []struct {
+		name    string
+		params  string
+		payload sourcemetrics.PrometheusMetricMap
+	}{
+		{"vllm", `{}`, sourcemetrics.PrometheusMetricMap{vllmFamily: wanted}},
+		{"sglang", `{}`, sourcemetrics.PrometheusMetricMap{sglangFamily: wanted}},
+		{"configured", `{"promptLengthMetrics": ["other:prompt_tokens"]}`, sourcemetrics.PrometheusMetricMap{"other:prompt_tokens": wanted}},
+		{"configured_first", `{"promptLengthMetrics": ["other:prompt_tokens"]}`, sourcemetrics.PrometheusMetricMap{"other:prompt_tokens": wanted, vllmFamily: other}},
+		{"built_in_next_to_configured", `{"promptLengthMetrics": ["other:prompt_tokens"]}`, sourcemetrics.PrometheusMetricMap{sglangFamily: wanted}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newTestPlugin(t, tt.params)
+				for name := range tt.payload {
+					assert.Contains(t, p.MetricFamilies(), name)
+				}
+				require.NoError(t, extract(t, p, "a", tt.payload))
+				time.Sleep(startupDelay)
+				require.NoError(t, extract(t, p, "a", tt.payload))
+				assert.InDelta(t, 500, thresholdOf(p), 1e-9)
+			})
+		})
+	}
+}
+
+func TestExtractRejectsOtherMetricTypes(t *testing.T) {
+	p := newTestPlugin(t, `{"promptLengthMetrics": ["other:prompt_tokens"]}`)
+	gauge := &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum()}
+	require.ErrorContains(t, extract(t, p, "a", sourcemetrics.PrometheusMetricMap{"other:prompt_tokens": gauge}), "not a histogram")
+	assert.False(t, p.histogramSeen.Load())
+}
+
+func TestExtractWithoutHistogram(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPlugin(t, `{}`)
+		busy := func(count float64) sourcemetrics.PrometheusMetricMap {
+			return sourcemetrics.PrometheusMetricMap{vllmFamily: family(0, 1000, 0, 2000, count)}
+		}
+		require.NoError(t, extract(t, p, "a", busy(1000)))
+		time.Sleep(startupDelay)
+		require.NoError(t, extract(t, p, "a", busy(1000)))
+		require.InDelta(t, 1500, thresholdOf(p), 1e-9)
+
+		// b was scraped before it served its first request, so all of them are new.
+		require.NoError(t, extract(t, p, "b", sourcemetrics.PrometheusMetricMap{}))
+		// A scrape without the histogram keeps the counts of a, so its old requests
+		// are not new when the histogram is back.
+		require.NoError(t, extract(t, p, "a", sourcemetrics.PrometheusMetricMap{}))
+		for i := range 2 {
+			time.Sleep(defaultUpdateInterval)
+			require.NoError(t, extract(t, p, "b", sourcemetrics.PrometheusMetricMap{sglangFamily: family(0, 1000, float64(1000*(i+1)))}))
+			assert.InDelta(t, 500, thresholdOf(p), 1e-9)
+			require.NoError(t, extract(t, p, "a", busy(1000)))
+		}
+	})
+}
+
+func TestWarnsOnceWithoutHistogram(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var lines []string
 		ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
 		p := newTestPlugin(t, `{}`)
+		require.NoError(t, extract(t, p, "a", sourcemetrics.PrometheusMetricMap{}))
 		endpoints := candidates(load{classLong, 0})
 		p.Score(ctx, requestOf(100), endpoints)
+		time.Sleep(noHistogramWarningDelay - time.Second)
+		p.Score(ctx, requestOf(100), endpoints)
 		assert.Empty(t, lines)
-		time.Sleep(defaultUpdateInterval)
+		time.Sleep(time.Second)
 		p.Score(ctx, requestOf(100), endpoints)
 		p.Score(ctx, requestOf(100), endpoints)
 		require.Len(t, lines, 1)
 		assert.Contains(t, lines[0], "metrics-data-source")
+		assert.Contains(t, lines[0], sglangFamily)
 	})
 }
 
@@ -414,7 +616,7 @@ func TestScoreDuringUpdates(t *testing.T) {
 			meta := metadata(fmt.Sprintf("pod-%d", worker), nil)
 			for i := range 200 {
 				_ = p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-					Payload:  sourcemetrics.PrometheusMetricMap{promptLengthFamily: family(0, 1000, float64(2000*(i+1)))},
+					Payload:  sourcemetrics.PrometheusMetricMap{vllmFamily: family(0, 1000, float64(2000*(i+1)))},
 					Endpoint: fwkdl.NewEndpoint(meta, nil),
 				})
 			}
@@ -422,6 +624,7 @@ func TestScoreDuringUpdates(t *testing.T) {
 		wg.Go(func() {
 			for range 200 {
 				p.Score(t.Context(), requestOf(100), endpoints)
+				p.tracker.countEndpoints()
 			}
 		})
 	}

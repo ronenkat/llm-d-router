@@ -17,16 +17,18 @@ limitations under the License.
 package lengthclass
 
 import (
-	"maps"
 	"math"
 	"slices"
 
 	dto "github.com/prometheus/client_model/go"
 )
 
-// histogram maps a bucket's upper bound to the number of observations in that
-// bucket alone.
-type histogram map[float64]float64
+// bucket is the range of values above lower and up to upper.
+type bucket struct{ lower, upper float64 }
+
+// histogram maps a bucket to the number of observations in that bucket alone.
+// Buckets keep both bounds, because engines with different bounds can be summed.
+type histogram map[bucket]float64
 
 // newHistogram sums every series of the family.
 func newHistogram(family *dto.MetricFamily) histogram {
@@ -40,14 +42,16 @@ func newHistogram(family *dto.MetricFamily) histogram {
 			return 1
 		})
 		var below uint64
-		for _, bucket := range buckets {
-			if count := bucket.GetCumulativeCount(); count >= below {
-				h[bucket.GetUpperBound()] += float64(count - below)
+		var lower float64
+		for _, b := range buckets {
+			if count := b.GetCumulativeCount(); count >= below {
+				h[bucket{lower, b.GetUpperBound()}] += float64(count - below)
 				below = count
 			}
+			lower = b.GetUpperBound()
 		}
 		if total := metric.GetHistogram().GetSampleCount(); total > below {
-			h[math.Inf(1)] += float64(total - below)
+			h[bucket{lower, math.Inf(1)}] += float64(total - below)
 		}
 	}
 	return h
@@ -64,32 +68,52 @@ func (h histogram) total() float64 {
 // addSince adds the observations made since previous. A lower count than in
 // previous means that the engine restarted, so all of latest is new.
 func (h histogram) addSince(latest, previous histogram) {
-	for bound, count := range previous {
-		if latest[bound] < count {
+	for b, count := range previous {
+		if latest[b] < count {
 			previous = nil
 			break
 		}
 	}
-	for bound, count := range latest {
-		h[bound] += count - previous[bound]
+	for b, count := range latest {
+		h[b] += count - previous[b]
 	}
 }
 
-// percentile interpolates linearly inside the bucket that holds the rank. h must
+// percentile interpolates linearly inside the buckets that hold the rank. h must
 // not be empty and p must be above 0. A rank in the +Inf bucket yields the
 // highest finite bound.
 func (h histogram) percentile(p float64) float64 {
 	rank := p / 100 * h.total()
+	bounds := make([]float64, 0, 2*len(h))
+	for b := range h {
+		bounds = append(bounds, b.lower, b.upper)
+	}
+	slices.Sort(bounds)
 	var below, lower float64
-	for _, bound := range slices.Sorted(maps.Keys(h)) {
+	for _, bound := range slices.Compact(bounds) {
 		if math.IsInf(bound, 1) {
 			break
 		}
-		if below+h[bound] >= rank {
-			return lower + (bound-lower)*(rank-below)/h[bound]
+		upTo := h.countUpTo(bound)
+		if upTo >= rank && upTo > below {
+			return lower + (bound-lower)*(rank-below)/(upTo-below)
 		}
-		below += h[bound]
-		lower = bound
+		below, lower = upTo, bound
 	}
 	return lower
+}
+
+// countUpTo estimates the number of observations up to a finite value, taking
+// those of a bucket as evenly spread. The +Inf bucket counts as above any value.
+func (h histogram) countUpTo(value float64) float64 {
+	var total float64
+	for b, count := range h {
+		switch {
+		case value >= b.upper:
+			total += count
+		case value > b.lower && !math.IsInf(b.upper, 1):
+			total += count * (value - b.lower) / (b.upper - b.lower)
+		}
+	}
+	return total
 }
