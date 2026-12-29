@@ -945,7 +945,7 @@ Source: `pkg/epp/framework/plugins/scheduling/scorer/lengthclass/metrics.go`
 |---|---|---|---|
 | `llm_d_epp_length_class_threshold_tokens` | Gauge | `plugin_name` | Longest prompt, in tokens, that the length-class scorer treats as short. Absent until the first threshold is computed. |
 | `llm_d_epp_length_class_endpoints` | Gauge | `plugin_name`, `class` | Decode endpoints scraped in the last 5 minutes, by length class (`short`, `long`). |
-| `llm_d_epp_length_class_requests_total` | Counter | `plugin_name`, `request_class`, `both_allowed` | Requests scored, by request class and whether both endpoint classes were allowed. |
+| `llm_d_epp_length_class_requests_total` | Counter | `plugin_name`, `request_class`, `both_allowed` | Requests scored, by request class (`short`, `long`, `unknown`) and whether both endpoint classes were allowed. A request is `unknown` when its prompt length is not known or no threshold has been computed yet. |
 
 ### Token producer render
 

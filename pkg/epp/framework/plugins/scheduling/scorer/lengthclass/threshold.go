@@ -68,25 +68,14 @@ func newTracker(percentile float64, interval time.Duration) *tracker {
 }
 
 // observe records one scrape, where h is nil if the endpoint did not report the
-// histogram, and returns the number of short and long
-// endpoints, and a new threshold when an update is due.
-func (t *tracker) observe(meta *fwkdl.EndpointMetadata, h histogram) (short, long int, threshold float64, updated bool) {
+// histogram, and returns a new threshold when an update is due.
+func (t *tracker) observe(meta *fwkdl.EndpointMetadata, h histogram) (threshold float64, updated bool) {
 	now := time.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	id := meta.ID.String()
 	t.endpoints[id] = seenEndpoint{short: isShort(meta), lastScrape: now}
-	for name, endpoint := range t.endpoints {
-		switch {
-		case now.Sub(endpoint.lastScrape) > endpointExpiry:
-			delete(t.endpoints, name)
-		case endpoint.short:
-			short++
-		default:
-			long++
-		}
-	}
 
 	// Ranks behind one port share a scrape, which must be counted once.
 	address := meta.MetricsHost
@@ -112,10 +101,28 @@ func (t *tracker) observe(meta *fwkdl.EndpointMetadata, h histogram) (short, lon
 		t.nextUpdate = now.Add(min(startupDelay, t.interval))
 	}
 	if now.Before(t.nextUpdate) {
-		return short, long, 0, false
+		return 0, false
 	}
-	threshold, updated = t.update(now)
-	return short, long, threshold, updated
+	return t.update(now)
+}
+
+// countEndpoints returns the number of short and long endpoints, and forgets
+// those that are no longer scraped.
+func (t *tracker) countEndpoints() (short, long int) {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id, endpoint := range t.endpoints {
+		switch {
+		case now.Sub(endpoint.lastScrape) > endpointExpiry:
+			delete(t.endpoints, id)
+		case endpoint.short:
+			short++
+		default:
+			long++
+		}
+	}
+	return short, long
 }
 
 // update keeps the previous counts when there are too few new requests, so they

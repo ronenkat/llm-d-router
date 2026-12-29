@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -37,6 +38,7 @@ import (
 
 	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
@@ -206,6 +208,7 @@ func TestScoreCountsRequests(t *testing.T) {
 		{"short", 100, 0, classShort, "false"},
 		{"short_spilled", 100, 16, classShort, "true"},
 		{"long", testThreshold + 1, 0, classLong, "false"},
+		{"unknown", 0, 0, classUnknown, "true"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -313,6 +316,11 @@ func scrape(t *testing.T, p *LengthClass, meta *fwkdl.EndpointMetadata, f *dto.M
 	}))
 }
 
+func endpointsOf(p *LengthClass) [2]int {
+	short, long := p.tracker.countEndpoints()
+	return [2]int{short, long}
+}
+
 func thresholdOf(p *LengthClass) float64 {
 	return math.Float64frombits(p.threshold.Load())
 }
@@ -386,8 +394,8 @@ func TestThresholdWithRemovedAndAddedEndpoints(t *testing.T) {
 		}
 		assert.InDelta(t, 1500, thresholdOf(p), 1e-9)
 		assert.Len(t, p.tracker.series, 1, "removed endpoint is still tracked")
+		assert.Equal(t, [2]int{0, 1}, endpointsOf(p))
 		assert.Len(t, p.tracker.endpoints, 1, "removed endpoint is still tracked")
-		assert.Equal(t, 1.0, testutil.ToFloat64(classEndpoints.WithLabelValues(p.typedName.Name, classLong)))
 	})
 }
 
@@ -427,10 +435,47 @@ func TestEndpointsCountedBetweenScrapes(t *testing.T) {
 		for range 3 {
 			time.Sleep(time.Minute + time.Second)
 			scrape(t, p, metadata("a", nil), f)
-			assert.Equal(t, 2.0, testutil.ToFloat64(classEndpoints.WithLabelValues(p.typedName.Name, classLong)))
+			assert.Equal(t, [2]int{0, 2}, endpointsOf(p))
 			scrape(t, p, metadata("b", nil), f)
 		}
 	})
+}
+
+func TestEndpointCollector(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		collected := func(c *endpointCollector, short, long int) error {
+			return testutil.CollectAndCompare(c, strings.NewReader(fmt.Sprintf(`
+# HELP llm_d_epp_length_class_endpoints [ALPHA] Decode endpoints scraped in the last 5 minutes, by length class.
+# TYPE llm_d_epp_length_class_endpoints gauge
+llm_d_epp_length_class_endpoints{class="long",plugin_name="scorer"} %d
+llm_d_epp_length_class_endpoints{class="short",plugin_name="scorer"} %d
+`, long, short)))
+		}
+		c := newEndpointCollector()
+		c.add("scorer", newTestPlugin(t, `{}`).tracker)
+		p := newTestPlugin(t, `{}`)
+		c.add("scorer", p.tracker) // replaces the first instance
+		require.NoError(t, collected(c, 0, 0))
+
+		scrape(t, p, metadata("a", map[string]string{ClassLabel: classShort}), family(0, 1000, 10))
+		scrape(t, p, metadata("b", nil), family(0, 1000, 10))
+		scrape(t, p, metadata("c", nil), family(0, 1000, 10))
+		require.NoError(t, collected(c, 1, 2))
+
+		time.Sleep(endpointExpiry + time.Second)
+		require.NoError(t, collected(c, 0, 0), "endpoints count although scraping stopped")
+	})
+}
+
+func TestFactoryRegistersMetricsOnce(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	handle := plugin.NewEppHandle(t.Context(), nil, plugin.WithMetricsRecorder(registry))
+	for _, name := range []string{"one", "two", "one"} {
+		_, err := Factory(name, nil, handle)
+		require.NoError(t, err)
+	}
+	_, err := registry.Gather()
+	require.NoError(t, err)
 }
 
 func TestSharedMetricsAddressCountsOnce(t *testing.T) {
@@ -450,7 +495,6 @@ func TestSharedMetricsAddressCountsOnce(t *testing.T) {
 func TestRelabelKeepsThreshold(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newTestPlugin(t, `{}`)
-		name := p.typedName.Name
 		f := family(0, 1000, 1000, 2000, 1000)
 		scrape(t, p, metadata("a", nil), f)
 		scrape(t, p, metadata("b", nil), f)
@@ -458,12 +502,11 @@ func TestRelabelKeepsThreshold(t *testing.T) {
 		scrape(t, p, metadata("a", nil), f)
 		before := thresholdOf(p)
 		require.NotZero(t, before)
-		assert.Equal(t, 0.0, testutil.ToFloat64(classEndpoints.WithLabelValues(name, classShort)))
+		assert.Equal(t, [2]int{0, 2}, endpointsOf(p))
 
 		scrape(t, p, metadata("a", map[string]string{ClassLabel: classShort}), f)
 		assert.Equal(t, before, thresholdOf(p))
-		assert.Equal(t, 1.0, testutil.ToFloat64(classEndpoints.WithLabelValues(name, classShort)))
-		assert.Equal(t, 1.0, testutil.ToFloat64(classEndpoints.WithLabelValues(name, classLong)))
+		assert.Equal(t, [2]int{1, 1}, endpointsOf(p))
 	})
 }
 
@@ -580,6 +623,7 @@ func TestScoreDuringUpdates(t *testing.T) {
 		wg.Go(func() {
 			for range 200 {
 				p.Score(t.Context(), requestOf(100), endpoints)
+				p.tracker.countEndpoints()
 			}
 		})
 	}

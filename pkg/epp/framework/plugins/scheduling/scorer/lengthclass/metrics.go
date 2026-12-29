@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
 	compbasemetrics "k8s.io/component-base/metrics"
@@ -38,14 +39,7 @@ var (
 		[]string{"plugin_name"},
 	)
 
-	classEndpoints = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
-			Name:      "length_class_endpoints",
-			Help:      metricsutil.HelpMsgWithStability("Decode endpoints scraped in the last 5 minutes, by length class.", compbasemetrics.ALPHA),
-		},
-		[]string{"plugin_name", "class"},
-	)
+	classEndpoints = newEndpointCollector()
 
 	classRequests = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -75,11 +69,48 @@ func registerMetrics(registerer prometheus.Registerer) error {
 	return nil
 }
 
-func recordRequest(pluginName string, short, bothAllowed bool) {
-	classRequests.WithLabelValues(pluginName, className(short), strconv.FormatBool(bothAllowed)).Inc()
+func recordRequest(pluginName, class string, bothAllowed bool) {
+	classRequests.WithLabelValues(pluginName, class, strconv.FormatBool(bothAllowed)).Inc()
 }
 
-func recordEndpoints(pluginName string, short, long int) {
-	classEndpoints.WithLabelValues(pluginName, classShort).Set(float64(short))
-	classEndpoints.WithLabelValues(pluginName, classLong).Set(float64(long))
+// endpointCollector counts the endpoints of each plugin instance when Prometheus
+// collects them, so the counts stay current when no scrape arrives.
+type endpointCollector struct {
+	endpoints *prometheus.Desc
+
+	mu       sync.Mutex
+	trackers map[string]*tracker // by plugin name
+}
+
+func newEndpointCollector() *endpointCollector {
+	return &endpointCollector{
+		endpoints: prometheus.NewDesc(
+			prometheus.BuildFQName("", eppmetrics.LLMDRouterEndpointPickerSubsystem, "length_class_endpoints"),
+			metricsutil.HelpMsgWithStability("Decode endpoints scraped in the last 5 minutes, by length class.", compbasemetrics.ALPHA),
+			[]string{"plugin_name", "class"}, nil),
+		trackers: map[string]*tracker{},
+	}
+}
+
+// add reports the endpoints of t, which replaces an earlier instance of the plugin.
+func (c *endpointCollector) add(pluginName string, t *tracker) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.trackers[pluginName] = t
+}
+
+// Describe implements prometheus.Collector.
+func (c *endpointCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.endpoints
+}
+
+// Collect implements prometheus.Collector.
+func (c *endpointCollector) Collect(ch chan<- prometheus.Metric) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for pluginName, t := range c.trackers {
+		short, long := t.countEndpoints()
+		ch <- prometheus.MustNewConstMetric(c.endpoints, prometheus.GaugeValue, float64(short), pluginName, classShort)
+		ch <- prometheus.MustNewConstMetric(c.endpoints, prometheus.GaugeValue, float64(long), pluginName, classLong)
+	}
 }

@@ -50,6 +50,9 @@ const (
 
 	classShort = "short"
 	classLong  = "long"
+	// classUnknown is the class of a request whose length is unknown, or that came
+	// before the first threshold. It is not a value of ClassLabel.
+	classUnknown = "unknown"
 
 	defaultThresholdPercentile = 50
 	defaultUpdateInterval      = 60 * time.Minute
@@ -131,6 +134,7 @@ func Factory(name string, decoder *json.Decoder, handle plugin.Handle) (plugin.P
 	if err != nil {
 		return nil, fmt.Errorf("invalid configuration for '%s' scorer: %w", PluginType, err)
 	}
+	classEndpoints.add(name, p.tracker)
 	if handle != nil {
 		if err := registerMetrics(handle.Metrics()); err != nil {
 			return nil, err
@@ -220,11 +224,10 @@ func (p *LengthClass) Extract(ctx context.Context, in fwkdl.PollInput[sourcemetr
 		break
 	}
 
-	short, long, threshold, updated := p.tracker.observe(meta, h)
-	recordEndpoints(p.typedName.Name, short, long)
-	if updated {
+	if threshold, updated := p.tracker.observe(meta, h); updated {
 		p.threshold.Store(math.Float64bits(threshold))
 		thresholdTokens.WithLabelValues(p.typedName.Name).Set(threshold)
+		short, long := p.tracker.countEndpoints()
 		log.FromContext(ctx).V(logutil.DEFAULT).Info("Length class threshold updated",
 			"plugin", p.typedName, "thresholdTokens", threshold, "shortEndpoints", short, "longEndpoints", long)
 	}
@@ -242,6 +245,7 @@ func (p *LengthClass) Score(ctx context.Context, request *scheduling.InferenceRe
 		for _, endpoint := range endpoints {
 			scores[endpoint] = 1
 		}
+		p.recordScored(ctx, length, threshold, classUnknown, true)
 		return scores
 	}
 
@@ -254,8 +258,16 @@ func (p *LengthClass) Score(ctx context.Context, request *scheduling.InferenceRe
 			scores[endpoint] = 0
 		}
 	}
-	recordRequest(p.typedName.Name, short, bothAllowed)
+	p.recordScored(ctx, length, threshold, className(short), bothAllowed)
 	return scores
+}
+
+func (p *LengthClass) recordScored(ctx context.Context, length, threshold float64, class string, bothAllowed bool) {
+	recordRequest(p.typedName.Name, class, bothAllowed)
+	if trace := log.FromContext(ctx).V(logutil.TRACE); trace.Enabled() {
+		trace.Info("Scored endpoints by length class", "plugin", p.typedName,
+			"promptTokens", length, "thresholdTokens", threshold, "class", class, "bothAllowed", bothAllowed)
+	}
 }
 
 // shortOverloaded compares the least loaded endpoint of each class.
