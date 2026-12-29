@@ -84,6 +84,7 @@ var audited = map[string]bool{
 	"no-hit-lru-scorer":            true,
 	"active-request-scorer":        true,
 	"context-length-aware":         true,
+	"length-class":                 true,
 	"topology-affinity-scorer":     true,
 	// P/D deciders
 	"always-disagg-pd-decider": true,

@@ -1,0 +1,126 @@
+# Length Class Scorer
+
+**Type:** `length-class`
+
+Keeps short and long requests on separate groups of decode endpoints, so that
+the decode steps of short requests are not slowed down by long contexts. The
+plugin is a scorer and a metrics extractor.
+
+- An endpoint is short when its pod has the label
+  `llm-d.ai/length-class: short`. Every other endpoint is long.
+- A request is short when its prompt has at most `T` tokens. `T` is a
+  percentile of the prompt lengths that the decode endpoints observed.
+
+| Request | Endpoints that score 1 |
+|---|---|
+| Long | Long |
+| Short | Short |
+| Short, and `shortLoad - longLoad >= loadLead` | Short and long |
+| Unknown length, or `T` not computed yet | All |
+
+`shortLoad` is the lowest number of in-flight requests on a short candidate,
+divided by `loadRatio`. `longLoad` is the lowest number on a long candidate. All
+other endpoints score 0.
+
+A score is a preference. When all candidates have the wrong class, for example
+because a filter removed the others, the remaining scorers decide.
+
+## Threshold
+
+`T` comes from the `vllm:request_prompt_tokens` histogram of every endpoint
+whose `llm-d.ai/role` includes decode, or that has no role. The counts are
+summed over the endpoints, and `T` is interpolated linearly inside the bucket
+that holds the percentile.
+
+- The first value is computed 30 seconds after the first scrape, or after
+  `updateInterval` if that is shorter, from the counts since the engines
+  started.
+- Each later value uses the requests that finished since the last update.
+- With fewer than 1000 new requests, `T` is kept and the counts accumulate.
+
+## Changing the groups
+
+Label or unlabel pods while they run. Label all pods of a data-parallel group,
+because their ranks step together.
+
+```shell
+kubectl label pod <pod> llm-d.ai/length-class=short
+kubectl label pod <pod> llm-d.ai/length-class-
+```
+
+The label is not part of the pod template, so a recreated pod is long until it is
+labeled again.
+
+## Parameters
+
+- `thresholdPercentile` (number, optional, default: `50`): Percentile of the
+  observed prompt lengths used as `T`. Above 0 and below 100.
+- `updateInterval` (duration, optional, default: `10m`): How often `T` is
+  recomputed.
+- `loadLead` (number, optional, default: `4`): How far `shortLoad` must exceed
+  `longLoad` before short requests may use long endpoints. Must be positive.
+- `loadRatio` (number, optional, default: `4`): Number of in-flight short
+  requests that weigh as much as one long request. At least 1.
+
+## Configuration
+
+The plugin is Alpha, so the EPP needs `--allow-experimental-plugins`.
+
+List the plugin in a scheduling profile and under the extractors of a
+`metrics-data-source`. Without the second entry, `T` is never computed and all
+endpoints score 1.
+
+Set the weight to 1 plus the sum of the weights of the other scorers in the
+profile. With a lower weight, a cached prefix or a load difference can outweigh
+the length class.
+
+```yaml
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - type: length-class
+    name: decode-length-class
+  - type: metrics-data-source
+    name: isl-metrics-source
+    parameters:
+      interval: 10s
+  - type: decode-filter
+  - type: prefix-cache-scorer
+  - type: active-request-scorer
+  - type: max-score-picker
+schedulingProfiles:
+  - name: decode
+    plugins:
+      - pluginRef: decode-filter
+      - pluginRef: decode-length-class
+        weight: 3
+      - pluginRef: prefix-cache-scorer
+        weight: 1
+      - pluginRef: active-request-scorer
+        weight: 1
+      - pluginRef: max-score-picker
+dataLayer:
+  sources:
+    - pluginRef: isl-metrics-source
+      extractors:
+        - pluginRef: decode-length-class
+```
+
+Short endpoints hold more requests than long ones, so a
+[concurrency detector](../../../flowcontrol/saturationdetector/concurrency/README.md)
+with one cap for all endpoints limits them too early. Raise their cap with
+`endpointOverrides`:
+
+```yaml
+  - type: concurrency-detector
+    parameters:
+      maxConcurrency: 20
+      endpointOverrides:
+        - matchLabels:
+            llm-d.ai/length-class: short
+          maxConcurrency: 80
+```
+
+## Metrics
+
+See [Length class](../../../../../../../docs/metrics.md#length-class).
