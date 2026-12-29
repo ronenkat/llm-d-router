@@ -578,11 +578,15 @@ func TestExtractWithoutHistogram(t *testing.T) {
 
 		// b was scraped before it served its first request, so all of them are new.
 		require.NoError(t, extract(t, p, "b", sourcemetrics.PrometheusMetricMap{}))
-		// A scrape of a without the histogram does not look like a restart.
+		// A scrape without the histogram keeps the counts of a, so its old requests
+		// are not new when the histogram is back.
 		require.NoError(t, extract(t, p, "a", sourcemetrics.PrometheusMetricMap{}))
-		time.Sleep(defaultUpdateInterval)
-		require.NoError(t, extract(t, p, "b", sourcemetrics.PrometheusMetricMap{sglangFamily: family(0, 1000, 1000)}))
-		assert.InDelta(t, 500, thresholdOf(p), 1e-9)
+		for i := range 2 {
+			time.Sleep(defaultUpdateInterval)
+			require.NoError(t, extract(t, p, "b", sourcemetrics.PrometheusMetricMap{sglangFamily: family(0, 1000, float64(1000*(i+1)))}))
+			assert.InDelta(t, 500, thresholdOf(p), 1e-9)
+			require.NoError(t, extract(t, p, "a", busy(1000)))
+		}
 	})
 }
 
