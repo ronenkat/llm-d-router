@@ -67,7 +67,8 @@ func newTracker(percentile float64, interval time.Duration) *tracker {
 	}
 }
 
-// observe records one scrape and returns the number of short and long
+// observe records one scrape, where h is nil if the endpoint did not report the
+// histogram, and returns the number of short and long
 // endpoints, and a new threshold when an update is due.
 func (t *tracker) observe(meta *fwkdl.EndpointMetadata, h histogram) (short, long int, threshold float64, updated bool) {
 	now := time.Now()
@@ -102,7 +103,10 @@ func (t *tracker) observe(meta *fwkdl.EndpointMetadata, h histogram) (short, lon
 		}
 		t.series[address] = s
 	}
-	s.latest, s.lastScrape = h, now
+	s.lastScrape = now
+	if h != nil {
+		s.latest = h
+	}
 
 	if t.nextUpdate.IsZero() {
 		t.nextUpdate = now.Add(min(startupDelay, t.interval))

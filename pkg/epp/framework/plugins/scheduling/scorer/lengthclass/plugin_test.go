@@ -43,7 +43,12 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 )
 
-const testThreshold = 10000
+const (
+	testThreshold = 10000
+
+	vllmFamily   = "vllm:request_prompt_tokens"
+	sglangFamily = "sglang:prompt_tokens_histogram"
+)
 
 func newTestPlugin(t *testing.T, params string) *LengthClass {
 	t.Helper()
@@ -231,6 +236,7 @@ func TestFactoryRejects(t *testing.T) {
 		{"interval_malformed", `{"updateInterval": "soon"}`, "updateInterval"},
 		{"load_lead_zero", `{"loadLead": 0}`, "loadLead"},
 		{"load_ratio_below_one", `{"loadRatio": 0.5}`, "loadRatio"},
+		{"empty_metric_name", `{"promptLengthMetrics": [""]}`, "promptLengthMetrics"},
 		{"wrong_type", `{"loadRatio": "four"}`, "loadRatio"},
 	}
 	for _, tt := range tests {
@@ -254,7 +260,7 @@ func family(extra uint64, pairs ...float64) *dto.MetricFamily {
 	h.Bucket = append(h.Bucket, &dto.Bucket{UpperBound: proto.Float64(math.Inf(1)), CumulativeCount: proto.Uint64(cumulative)})
 	h.SampleCount = proto.Uint64(cumulative)
 	return &dto.MetricFamily{
-		Name:   proto.String(promptLengthFamily),
+		Name:   proto.String(vllmFamily),
 		Type:   dto.MetricType_HISTOGRAM.Enum(),
 		Metric: []*dto.Metric{{Histogram: h}},
 	}
@@ -282,16 +288,27 @@ func TestPercentile(t *testing.T) {
 	}
 }
 
+func TestPercentileOfDifferentBuckets(t *testing.T) {
+	// A few requests in narrow buckets must not move those in the wide one.
+	h := newHistogram(family(0, 5000, 0, 10000, 1000))
+	h.addSince(newHistogram(family(0, 5000, 0, 6000, 10, 10000, 0)), nil)
+	assert.InDelta(t, 7475, h.percentile(50), 1)
+
+	h = newHistogram(family(0, 100, 100))
+	h.addSince(newHistogram(family(0, 50, 100, 100, 0)), nil)
+	assert.InDelta(t, 100.0/3, h.percentile(50), 1e-9)
+}
+
 func TestNewHistogramSumsSeries(t *testing.T) {
 	f := family(1, 10, 2, 20, 3)
 	f.Metric = append(f.Metric, family(4, 10, 5, 20, 6).Metric...)
-	assert.Equal(t, histogram{10: 7, 20: 9, math.Inf(1): 5}, newHistogram(f))
+	assert.Equal(t, histogram{{0, 10}: 7, {10, 20}: 9, {20, math.Inf(1)}: 5}, newHistogram(f))
 }
 
 func scrape(t *testing.T, p *LengthClass, meta *fwkdl.EndpointMetadata, f *dto.MetricFamily) {
 	t.Helper()
 	require.NoError(t, p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-		Payload:  sourcemetrics.PrometheusMetricMap{promptLengthFamily: f},
+		Payload:  sourcemetrics.PrometheusMetricMap{vllmFamily: f},
 		Endpoint: fwkdl.NewEndpoint(meta, nil),
 	}))
 }
@@ -461,23 +478,80 @@ func TestExtractSkipsEndpointsThatDoNotDecode(t *testing.T) {
 	}
 }
 
-func TestExtractWithoutHistogram(t *testing.T) {
-	p := newTestPlugin(t, `{}`)
-	err := p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-		Payload:  sourcemetrics.PrometheusMetricMap{},
-		Endpoint: fwkdl.NewEndpoint(metadata("a", nil), nil),
+func extract(t *testing.T, p *LengthClass, name string, payload sourcemetrics.PrometheusMetricMap) error {
+	t.Helper()
+	return p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
+		Payload:  payload,
+		Endpoint: fwkdl.NewEndpoint(metadata(name, nil), nil),
 	})
-	require.ErrorContains(t, err, promptLengthFamily)
 }
 
-func TestWarnsOnceWithoutScrapes(t *testing.T) {
+func TestExtractFindsHistogram(t *testing.T) {
+	wanted, other := family(0, 1000, 1000), family(0, 1000, 0, 2000, 1000)
+	tests := []struct {
+		name    string
+		params  string
+		payload sourcemetrics.PrometheusMetricMap
+	}{
+		{"vllm", `{}`, sourcemetrics.PrometheusMetricMap{vllmFamily: wanted}},
+		{"sglang", `{}`, sourcemetrics.PrometheusMetricMap{sglangFamily: wanted}},
+		{"configured", `{"promptLengthMetrics": ["other:prompt_tokens"]}`, sourcemetrics.PrometheusMetricMap{"other:prompt_tokens": wanted}},
+		{"configured_first", `{"promptLengthMetrics": ["other:prompt_tokens"]}`, sourcemetrics.PrometheusMetricMap{"other:prompt_tokens": wanted, vllmFamily: other}},
+		{"built_in_next_to_configured", `{"promptLengthMetrics": ["other:prompt_tokens"]}`, sourcemetrics.PrometheusMetricMap{sglangFamily: wanted}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newTestPlugin(t, tt.params)
+				for name := range tt.payload {
+					assert.Contains(t, p.MetricFamilies(), name)
+				}
+				require.NoError(t, extract(t, p, "a", tt.payload))
+				time.Sleep(startupDelay)
+				require.NoError(t, extract(t, p, "a", tt.payload))
+				assert.InDelta(t, 500, thresholdOf(p), 1e-9)
+			})
+		})
+	}
+}
+
+func TestExtractRejectsOtherMetricTypes(t *testing.T) {
+	p := newTestPlugin(t, `{"promptLengthMetrics": ["other:prompt_tokens"]}`)
+	gauge := &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum()}
+	require.ErrorContains(t, extract(t, p, "a", sourcemetrics.PrometheusMetricMap{"other:prompt_tokens": gauge}), "not a histogram")
+	assert.False(t, p.histogramSeen.Load())
+}
+
+func TestExtractWithoutHistogram(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPlugin(t, `{}`)
+		busy := func(count float64) sourcemetrics.PrometheusMetricMap {
+			return sourcemetrics.PrometheusMetricMap{vllmFamily: family(0, 1000, 0, 2000, count)}
+		}
+		require.NoError(t, extract(t, p, "a", busy(1000)))
+		time.Sleep(startupDelay)
+		require.NoError(t, extract(t, p, "a", busy(1000)))
+		require.InDelta(t, 1500, thresholdOf(p), 1e-9)
+
+		// b was scraped before it served its first request, so all of them are new.
+		require.NoError(t, extract(t, p, "b", sourcemetrics.PrometheusMetricMap{}))
+		// A scrape of a without the histogram does not look like a restart.
+		require.NoError(t, extract(t, p, "a", sourcemetrics.PrometheusMetricMap{}))
+		time.Sleep(defaultUpdateInterval)
+		require.NoError(t, extract(t, p, "b", sourcemetrics.PrometheusMetricMap{sglangFamily: family(0, 1000, 1000)}))
+		assert.InDelta(t, 500, thresholdOf(p), 1e-9)
+	})
+}
+
+func TestWarnsOnceWithoutHistogram(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var lines []string
 		ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
 		p := newTestPlugin(t, `{}`)
+		require.NoError(t, extract(t, p, "a", sourcemetrics.PrometheusMetricMap{}))
 		endpoints := candidates(load{classLong, 0})
 		p.Score(ctx, requestOf(100), endpoints)
-		time.Sleep(noScrapeWarningDelay - time.Second)
+		time.Sleep(noHistogramWarningDelay - time.Second)
 		p.Score(ctx, requestOf(100), endpoints)
 		assert.Empty(t, lines)
 		time.Sleep(time.Second)
@@ -485,6 +559,7 @@ func TestWarnsOnceWithoutScrapes(t *testing.T) {
 		p.Score(ctx, requestOf(100), endpoints)
 		require.Len(t, lines, 1)
 		assert.Contains(t, lines[0], "metrics-data-source")
+		assert.Contains(t, lines[0], sglangFamily)
 	})
 }
 
@@ -497,7 +572,7 @@ func TestScoreDuringUpdates(t *testing.T) {
 			meta := metadata(fmt.Sprintf("pod-%d", worker), nil)
 			for i := range 200 {
 				_ = p.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{
-					Payload:  sourcemetrics.PrometheusMetricMap{promptLengthFamily: family(0, 1000, float64(2000*(i+1)))},
+					Payload:  sourcemetrics.PrometheusMetricMap{vllmFamily: family(0, 1000, float64(2000*(i+1)))},
 					Endpoint: fwkdl.NewEndpoint(meta, nil),
 				})
 			}

@@ -28,10 +28,24 @@ because a filter removed the others, the remaining scorers decide.
 
 ## Threshold
 
-`T` comes from the `vllm:request_prompt_tokens` histogram of every endpoint
-whose `llm-d.ai/role` includes decode, or that has no role. The counts are
-summed over the endpoints, and `T` is interpolated linearly inside the bucket
-that holds the percentile.
+`T` comes from the prompt length histogram of every endpoint whose
+`llm-d.ai/role` includes decode, or that has no role. The counts are summed over
+the endpoints, and `T` is interpolated linearly inside the bucket that holds the
+percentile.
+
+| Model server | Histogram |
+|---|---|
+| vLLM | `vllm:request_prompt_tokens` |
+| SGLang, with `--enable-metrics` | `sglang:prompt_tokens_histogram` |
+| Other | Set `promptLengthMetrics` |
+
+The scorer uses the histogram that an endpoint reports, so endpoints need no
+engine label and one pool can mix engines. An endpoint that reports none does not
+affect `T`.
+
+`T` is only as precise as the buckets. vLLM's bounds are 1, 2 and 5 times powers
+of 10, so when all prompts have 5100 tokens, `T` is 7500, the middle of the bucket
+from 5000 to 10000. SGLang's default buckets are narrower.
 
 - The first value is computed at the first scrape that is at least 30 seconds, or
   `updateInterval` if that is shorter, after the initial one. It uses the counts
@@ -72,6 +86,9 @@ labeled again.
 - `inFlightLoadProducerName` (string, optional): Name of the
   `inflight-load-producer` whose load is compared. Set it when the configuration
   names its producer; otherwise a second, default producer is created.
+- `promptLengthMetrics` (list of strings, optional): Names of prompt length
+  histograms of other model servers. They are looked for before the ones of vLLM
+  and SGLang.
 
 ## Configuration
 
