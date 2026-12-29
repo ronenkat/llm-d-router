@@ -143,6 +143,17 @@ func TestScore(t *testing.T) {
 	}
 }
 
+func TestScoreReadsNamedInFlightLoadProducer(t *testing.T) {
+	p := withThreshold(t, `{"inFlightLoadProducerName": "decode-load"}`)
+	key := attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName("decode-load")
+	assert.Contains(t, p.Consumes().Required, key)
+	assert.NotContains(t, p.Consumes().Required, attrconcurrency.InFlightLoadDataKey)
+
+	endpoints := candidates(load{classShort, 0}, load{classLong, 0})
+	endpoints[0].Put(key, &attrconcurrency.InFlightLoad{Requests: 16})
+	assert.Equal(t, []float64{1, 1}, scoresOf(p, t, requestOf(100), endpoints))
+}
+
 func TestScoreBeforeThreshold(t *testing.T) {
 	p := newTestPlugin(t, `{}`)
 	for _, tokens := range []int{1, 1000000} {

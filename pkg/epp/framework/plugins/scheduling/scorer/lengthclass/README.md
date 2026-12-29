@@ -66,6 +66,9 @@ labeled again.
   `longLoad` before short requests may use long endpoints. Must be positive.
 - `loadRatio` (number, optional, default: `4`): Number of in-flight short
   requests that weigh as much as one long request. At least 1.
+- `inFlightLoadProducerName` (string, optional): Name of the
+  `inflight-load-producer` whose load is compared. Set it when the configuration
+  names its producer; otherwise a second, default producer is created.
 
 ## Configuration
 

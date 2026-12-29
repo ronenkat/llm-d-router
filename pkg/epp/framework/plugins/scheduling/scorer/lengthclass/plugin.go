@@ -73,6 +73,9 @@ type parameters struct {
 	// LoadRatio is the number of in-flight short requests that weigh as much as
 	// one long request.
 	LoadRatio float64 `json:"loadRatio"`
+	// InFlightLoadProducerName is the name of the inflight-load-producer to read.
+	// Empty means the default one.
+	InFlightLoadProducerName string `json:"inFlightLoadProducerName,omitempty"`
 }
 
 var (
@@ -90,6 +93,8 @@ type LengthClass struct {
 	updateInterval time.Duration
 	loadLead       float64
 	loadRatio      float64
+	// inFlightLoadDataKey is the attribute that holds the in-flight load.
+	inFlightLoadDataKey plugin.DataKey
 
 	tracker *tracker
 	// threshold holds the float64 bits of the boundary in tokens, 0 until known.
@@ -146,6 +151,8 @@ func newLengthClass(name string, params parameters) (*LengthClass, error) {
 		loadLead:       params.LoadLead,
 		loadRatio:      params.LoadRatio,
 		tracker:        newTracker(params.ThresholdPercentile, interval),
+
+		inFlightLoadDataKey: attrconcurrency.InFlightLoadDataKey.WithNonEmptyProducerName(params.InFlightLoadProducerName),
 	}, nil
 }
 
@@ -164,7 +171,7 @@ func (p *LengthClass) Consumes() plugin.DataDependencies {
 	return plugin.DataDependencies{
 		Required: map[plugin.DataKey]any{
 			tokenproducer.TokenizedPromptDataKey: fwkrequest.TokenizedRequest{},
-			attrconcurrency.InFlightLoadDataKey:  attrconcurrency.InFlightLoad{},
+			p.inFlightLoadDataKey:                attrconcurrency.InFlightLoad{},
 		},
 	}
 }
@@ -234,10 +241,8 @@ func (p *LengthClass) shortOverloaded(endpoints []scheduling.Endpoint) bool {
 	shortLoad, longLoad := math.Inf(1), math.Inf(1)
 	for _, endpoint := range endpoints {
 		var load float64
-		if value, ok := endpoint.Get(attrconcurrency.InFlightLoadDataKey); ok {
-			if inFlight, ok := value.(*attrconcurrency.InFlightLoad); ok && inFlight != nil {
-				load = float64(inFlight.Requests)
-			}
+		if inFlight, ok := fwkdl.ReadAttribute[*attrconcurrency.InFlightLoad](endpoint, p.inFlightLoadDataKey); ok && inFlight != nil {
+			load = float64(inFlight.Requests)
 		}
 		if isShort(endpoint.GetMetadata()) {
 			shortLoad = min(shortLoad, load)
