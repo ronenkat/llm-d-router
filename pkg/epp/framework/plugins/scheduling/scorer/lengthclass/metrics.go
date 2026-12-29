@@ -42,7 +42,7 @@ var (
 		prometheus.GaugeOpts{
 			Subsystem: eppmetrics.LLMDRouterEndpointPickerSubsystem,
 			Name:      "length_class_endpoints",
-			Help:      metricsutil.HelpMsgWithStability("Decode endpoints scraped in the last minute, by length class.", compbasemetrics.ALPHA),
+			Help:      metricsutil.HelpMsgWithStability("Decode endpoints scraped in the last 5 minutes, by length class.", compbasemetrics.ALPHA),
 		},
 		[]string{"plugin_name", "class"},
 	)

@@ -52,9 +52,13 @@ const (
 	promptLengthFamily = "vllm:request_prompt_tokens"
 
 	defaultThresholdPercentile = 50
-	defaultUpdateInterval      = 10 * time.Minute
+	defaultUpdateInterval      = 60 * time.Minute
 	defaultLoadLead            = 4
 	defaultLoadRatio           = 4
+
+	// noScrapeWarningDelay is how long requests are scored without a scrape
+	// before the plugin warns. It must exceed the interval of the metrics source.
+	noScrapeWarningDelay = 5 * time.Minute
 )
 
 type parameters struct {
@@ -247,14 +251,14 @@ func (p *LengthClass) shortOverloaded(endpoints []scheduling.Endpoint) bool {
 	return shortLoad/p.loadRatio-longLoad >= p.loadLead
 }
 
-// checkScraped warns once when requests have been scored for a whole update
-// interval and no metrics source has delivered a scrape.
+// checkScraped warns once when requests have been scored for
+// noScrapeWarningDelay and no metrics source has delivered a scrape.
 func (p *LengthClass) checkScraped(ctx context.Context) {
 	if p.scraped.Load() {
 		return
 	}
 	now := time.Now()
-	if p.firstScored.CompareAndSwap(0, now.UnixNano()) || now.Sub(time.Unix(0, p.firstScored.Load())) < p.updateInterval {
+	if p.firstScored.CompareAndSwap(0, now.UnixNano()) || now.Sub(time.Unix(0, p.firstScored.Load())) < noScrapeWarningDelay {
 		return
 	}
 	p.warnNoScrapes.Do(func() {

@@ -32,11 +32,16 @@ whose `llm-d.ai/role` includes decode, or that has no role. The counts are
 summed over the endpoints, and `T` is interpolated linearly inside the bucket
 that holds the percentile.
 
-- The first value is computed 30 seconds after the first scrape, or after
-  `updateInterval` if that is shorter, from the counts since the engines
-  started.
+- The first value is computed at the first scrape that is at least 30 seconds, or
+  `updateInterval` if that is shorter, after the initial one. It uses the counts
+  since the engines started.
 - Each later value uses the requests that finished since the last update.
 - With fewer than 1000 new requests, `T` is kept and the counts accumulate.
+
+The counts are cumulative, so the `interval` of the metrics source can be much
+shorter than `updateInterval`. It sets when the first value is available and how
+many requests are missed when an engine restarts. Keep it below 5 minutes, after
+which an endpoint no longer counts in the endpoints metric.
 
 ## Changing the groups
 
@@ -55,7 +60,7 @@ labeled again.
 
 - `thresholdPercentile` (number, optional, default: `50`): Percentile of the
   observed prompt lengths used as `T`. Above 0 and below 100.
-- `updateInterval` (duration, optional, default: `10m`): How often `T` is
+- `updateInterval` (duration, optional, default: `60m`): How often `T` is
   recomputed.
 - `loadLead` (number, optional, default: `4`): How far `shortLoad` must exceed
   `longLoad` before short requests may use long endpoints. Must be positive.
@@ -83,7 +88,7 @@ plugins:
   - type: metrics-data-source
     name: isl-metrics-source
     parameters:
-      interval: 10s
+      interval: 1m
   - type: decode-filter
   - type: prefix-cache-scorer
   - type: active-request-scorer

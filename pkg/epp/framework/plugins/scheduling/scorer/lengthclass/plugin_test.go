@@ -179,7 +179,7 @@ func TestFactoryDefaults(t *testing.T) {
 	require.NoError(t, err)
 	got := p.(*LengthClass)
 	assert.Equal(t, 50.0, got.tracker.percentile)
-	assert.Equal(t, 10*time.Minute, got.updateInterval)
+	assert.Equal(t, 60*time.Minute, got.updateInterval)
 	assert.Equal(t, 4.0, got.loadLead)
 	assert.Equal(t, 4.0, got.loadRatio)
 }
@@ -335,6 +335,22 @@ func TestThresholdWithRemovedAndAddedEndpoints(t *testing.T) {
 	})
 }
 
+func TestEndpointsCountedBetweenScrapes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newTestPlugin(t, `{}`)
+		f := family(0, 1000, 10)
+		scrape(t, p, metadata("a", nil), f)
+		scrape(t, p, metadata("b", nil), f)
+		// Every scrape of a sees b at its oldest, just over a minute ago.
+		for range 3 {
+			time.Sleep(time.Minute + time.Second)
+			scrape(t, p, metadata("a", nil), f)
+			assert.Equal(t, 2.0, testutil.ToFloat64(classEndpoints.WithLabelValues(p.typedName.Name, classLong)))
+			scrape(t, p, metadata("b", nil), f)
+		}
+	})
+}
+
 func TestSharedMetricsAddressCountsOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := newTestPlugin(t, `{}`)
@@ -396,8 +412,10 @@ func TestWarnsOnceWithoutScrapes(t *testing.T) {
 		p := newTestPlugin(t, `{}`)
 		endpoints := candidates(load{classLong, 0})
 		p.Score(ctx, requestOf(100), endpoints)
+		time.Sleep(noScrapeWarningDelay - time.Second)
+		p.Score(ctx, requestOf(100), endpoints)
 		assert.Empty(t, lines)
-		time.Sleep(defaultUpdateInterval)
+		time.Sleep(time.Second)
 		p.Score(ctx, requestOf(100), endpoints)
 		p.Score(ctx, requestOf(100), endpoints)
 		require.Len(t, lines, 1)

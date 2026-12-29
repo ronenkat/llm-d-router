@@ -30,8 +30,8 @@ const (
 	// minRequests is the fewest finished requests a threshold is computed from.
 	minRequests = 1000
 	// endpointExpiry is how long an endpoint counts in the endpoints gauge after
-	// its last scrape.
-	endpointExpiry = time.Minute
+	// its last scrape. It must exceed the interval of the metrics source.
+	endpointExpiry = 5 * time.Minute
 )
 
 // series is the prompt length histogram of one metrics address.
